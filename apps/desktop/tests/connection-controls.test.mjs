@@ -3,6 +3,20 @@ import test from "node:test";
 
 const controls = await import("../src/connectionControls.ts").catch(() => null);
 
+test("OpenPort MEDG981 connects with the default tuning channels after Identify", () => {
+  const state = {
+    busy: false, recording: false, replaying: false, hasSignals: false,
+    sxPort: "", sxIdentityMatches: false, openPortProvider: "opta",
+    openPortIdentityMatches: true, openPortMode: "medg981",
+    bluetoothAddress: "", bluetoothIdentityMatches: false,
+  };
+  assert.deepEqual(controls.connectionControlState("openport2", state), {
+    identifyDisabled: false, connectDisabled: false, connectLabel: "Connect MEDG9.8.1",
+  });
+  assert.equal(controls.connectionControlState("openport2", { ...state, openPortIdentityMatches: false }).connectDisabled, true);
+  assert.equal(controls.connectionControlState("openport2", { ...state, recording: true }).connectDisabled, true);
+});
+
 test("profile standby connects without a preselected polling set while preserving other guards", () => {
   const state = {
     busy: false, recording: false, replaying: false, hasSignals: false,

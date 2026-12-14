@@ -2042,9 +2042,15 @@ fn list_adapters(app: &AppHandle) -> (Vec<AgentAdapterInfo>, Vec<String>) {
                     provider_id: provider.id,
                 },
             }));
-            adapters.extend(providers.into_iter().map(|provider| AgentAdapterInfo {
+            adapters.extend(providers.iter().cloned().map(|provider| AgentAdapterInfo {
                 label: format!("OpenPort 2 Subaru SSM K-Line · {}", provider.name),
                 choice: AgentAdapterChoice::OpenPort2SubaruSsm {
+                    provider_id: provider.id,
+                },
+            }));
+            adapters.extend(providers.into_iter().map(|provider| AgentAdapterInfo {
+                label: format!("OpenPort 2 MEDG9.8.1 tuning · {}", provider.name),
+                choice: AgentAdapterChoice::OpenPort2Medg981 {
                     provider_id: provider.id,
                 },
             }));
@@ -2424,6 +2430,12 @@ fn connect_adapter_with_selection(
     log_signal_ids: Vec<String>,
     graph_signal_ids: Vec<String>,
 ) -> Result<(String, Vec<String>), String> {
+    let medg = matches!(&choice, AgentAdapterChoice::OpenPort2Medg981 { .. });
+    let log_signal_ids = if medg && log_signal_ids.is_empty() {
+        lognook_core::MEDG_TUNING_SIGNAL_IDS.map(str::to_owned).to_vec()
+    } else {
+        log_signal_ids
+    };
     let state = app.state::<AppState>();
     let engine = state
         .engine
@@ -2433,7 +2445,18 @@ fn connect_adapter_with_selection(
         .agent_selection
         .lock()
         .map_err(|_| "Agent selection is unavailable".to_owned())?;
-    let proposed = if matches!(&choice, AgentAdapterChoice::OpenPort2SubaruSsm { .. }) {
+    let proposed = if medg {
+        let supported = lognook_core::MEDG_TUNING_SIGNAL_IDS.map(str::to_owned);
+        if log_signal_ids.iter().any(|id| !supported.contains(id)) {
+            return Err("Choose MEDG9.8.1 tuning signal IDs for this connection".into());
+        }
+        let graphs = if graph_signal_ids.is_empty() {
+            log_signal_ids.clone()
+        } else {
+            graph_signal_ids
+        };
+        proposed_signal_selection(&engine, &supported, log_signal_ids.clone(), graphs)?
+    } else if matches!(&choice, AgentAdapterChoice::OpenPort2SubaruSsm { .. }) {
         if !log_signal_ids.is_empty() || !graph_signal_ids.is_empty() {
             return Err(
                 "Subaru SSM K-Line uses candidate IDs through oem_logging; leave standard PID selections empty".into(),
@@ -2520,6 +2543,10 @@ fn connect_adapter_in_engine(
                 ))
                 .map_err(|error| error.to_string());
         }
+        AgentAdapterChoice::OpenPort2Medg981 { provider_id } => Box::new(OpenPort2Adapter::new_medg981(
+            crate::commands::worker_path()?,
+            provider_id,
+        )),
         AgentAdapterChoice::Candlelight { .. } => {
             return Err("Use the explicit CAN adapter connection option for Candlelight".into());
         }
@@ -2546,6 +2573,7 @@ fn adapter_id(choice: &AgentAdapterChoice) -> String {
         AgentAdapterChoice::A30 { address } => format!("a30:{address}"),
         AgentAdapterChoice::OpenPort2 { provider_id }
         | AgentAdapterChoice::OpenPort2SubaruSsm { provider_id } => provider_id.clone(),
+        AgentAdapterChoice::OpenPort2Medg981 { provider_id } => format!("openport2:medg981:{provider_id}"),
         AgentAdapterChoice::Candlelight { id, .. } => format!("candlelight:{id}"),
         AgentAdapterChoice::CandlelightObd { id, .. } => format!("candlelight-obd:{id}"),
     }

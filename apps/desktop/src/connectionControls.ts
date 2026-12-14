@@ -1,4 +1,5 @@
 export type AdapterKind = "simulator" | "obdlink_sx" | "openport2" | "elm327" | "a30" | "candlelight_obd" | "medg_tuning_log";
+export type OpenPortMode = "obd_can" | "subaru_ssm" | "medg981";
 
 export type ConnectionControlInput = {
   busy: boolean;
@@ -10,7 +11,7 @@ export type ConnectionControlInput = {
   sxIdentityMatches: boolean;
   openPortProvider: string;
   openPortIdentityMatches: boolean;
-  openPortMode?: "obd_can" | "subaru_ssm";
+  openPortMode?: OpenPortMode;
   bluetoothAddress: string;
   bluetoothIdentityMatches: boolean;
   canObdDevice?: string;
@@ -43,12 +44,14 @@ export function connectionControlState(adapter: AdapterKind, state: ConnectionCo
         : adapter === "candlelight_obd" ? state.canObdIdentityMatches
           : state.bluetoothIdentityMatches);
   const profileStandby = adapter !== "candlelight_obd" && state.profileStandby;
-  const hasSignals = state.hasSignals || (adapter === "openport2" && state.openPortMode === "subaru_ssm");
+  const openPortMode = adapter === "openport2" ? state.openPortMode : undefined;
+  const hasSignals = state.hasSignals || openPortMode === "subaru_ssm" || openPortMode === "medg981";
+  const connectLabel = openPortMode === "subaru_ssm" ? "Connect Subaru SSM"
+    : openPortMode === "medg981" ? "Connect MEDG9.8.1"
+      : `Connect ${adapterLabel(adapter)}`;
   return {
     identifyDisabled: !ready || adapter === "simulator" || !hasAdapter,
     connectDisabled: !ready || (!hasSignals && !profileStandby) || !hasAdapter || !identified,
-    connectLabel: adapter === "openport2" && state.openPortMode === "subaru_ssm"
-      ? "Connect Subaru SSM"
-      : `Connect ${adapterLabel(adapter)}`,
+    connectLabel,
   };
 }

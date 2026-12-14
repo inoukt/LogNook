@@ -6,7 +6,7 @@ use crate::{
     ResearchTestRequest, ResearchTestResult, Sample, SignalDefinition, standard_obd_signals,
 };
 use lognook_j2534_protocol::{
-    J2534Identity, J2534Provider, Mode01Payload, Mode09Failure, Mode09MalformedFrame,
+    J2534Identity, J2534Provider, Medg981Read, Mode01Payload, Mode09Failure, Mode09MalformedFrame,
     Mode09Payload, Mode09Response, OemCandidateFailure, OemCandidatePayload,
     OemCandidateRequestKind, StandardDtcFailure, StandardDtcMalformedFrame, StandardDtcPayload,
     StandardDtcResponse, StandardDtcService, SubaruSsmReadPayload, WorkerErrorKind, WorkerRequest,
@@ -74,6 +74,109 @@ fn connected() -> WorkerResponse {
     WorkerResponse::Connected {
         identity: identity(),
     }
+}
+
+#[test]
+fn native_medg_samples_use_measured_values_and_skip_an_unavailable_channel() {
+    use Medg981Read::{Baro, Ignition, Knock, Map};
+    use crate::MEDG_TUNING_SIGNAL_IDS;
+
+    let data = |item, data: &[u8]| Ok(WorkerResponse::Medg981Data { item, data: data.to_vec() });
+    let (session, state) = FakeSession::new([
+        Ok(connected()),
+        data(Baro, &[100]),
+        data(Map, &[142]),
+        data(Knock, &(-2.25_f32).to_be_bytes()),
+        data(Ignition, &14.5_f32.to_be_bytes()),
+        data(Map, &[145]),
+        Ok(WorkerResponse::Error { kind: WorkerErrorKind::NoResponse, message: "fixture".into() }),
+        data(Ignition, &13.0_f32.to_be_bytes()),
+        Ok(WorkerResponse::Disconnected),
+    ]);
+    let mut adapter = OpenPort2Adapter::new_medg981(PathBuf::new(), "fixture".into())
+        .with_session(Box::new(session));
+    let capabilities = adapter.connect().unwrap();
+    let signals = capabilities.supported_signals;
+    assert!(capabilities.read_only && capabilities.protocol.starts_with("MEDG9.8.1"));
+    let first = adapter.read_samples(&signals).unwrap();
+    assert_eq!(first.iter().map(|s| s.signal_id.as_str()).collect::<Vec<_>>(), MEDG_TUNING_SIGNAL_IDS);
+    assert!((first[0].value - 42.0 * 0.145038).abs() < 1e-9);
+    assert_eq!(first[0].raw_bytes.as_deref(), Some([142, 100].as_slice()));
+    assert_eq!((first[1].value, first[2].value), (-2.25, 14.5));
+    let second = adapter.read_samples(&signals).unwrap();
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[1].signal_id, MEDG_TUNING_SIGNAL_IDS[2]);
+    assert!(second[1].elapsed_ns >= first[2].elapsed_ns);
+    adapter.disconnect();
+    let expected_reads = [Baro, Map, Knock, Ignition, Map, Knock, Ignition]
+        .map(|item| WorkerRequest::ReadMedg981 { item });
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(requests[0], WorkerRequest::ConnectMedg981 { provider_id: "fixture".into() });
+    assert_eq!(&requests[1..8], &expected_reads);
+    assert_eq!(requests[8], WorkerRequest::Disconnect);
+}
+
+#[test]
+fn native_medg_samples_reach_the_shared_recording_pipeline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MedgWorker(Arc<AtomicBool>);
+
+    impl WorkerSession for MedgWorker {
+        fn request(&mut self, request: WorkerRequest) -> Result<WorkerResponse, crate::LogNookError> {
+            match request {
+                WorkerRequest::ConnectMedg981 { .. } => Ok(connected()),
+                WorkerRequest::ReadMedg981 { .. } if !self.0.load(Ordering::Acquire) => {
+                    Ok(WorkerResponse::Error {
+                        kind: WorkerErrorKind::NoResponse,
+                        message: "fixture is waiting for recording".into(),
+                    })
+                }
+                WorkerRequest::ReadMedg981 { item } => {
+                    let data = match item {
+                        Medg981Read::Map => vec![150],
+                        Medg981Read::Baro => vec![98],
+                        Medg981Read::Knock => (-1.5_f32).to_be_bytes().to_vec(),
+                        Medg981Read::Ignition => 16.0_f32.to_be_bytes().to_vec(),
+                    };
+                    Ok(WorkerResponse::Medg981Data { item, data })
+                }
+                WorkerRequest::Disconnect => Ok(WorkerResponse::Disconnected),
+                other => panic!("unexpected native MEDG request: {other:?}"),
+            }
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    let path = std::env::temp_dir().join(format!("lognook-native-medg-{}.lognook", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (send, receive) = mpsc::channel();
+    let mut engine = LogNookEngine::new(move |event| { let _ = send.send(event); });
+    let ids = crate::MEDG_TUNING_SIGNAL_IDS.map(str::to_owned);
+    let ready = Arc::new(AtomicBool::new(false));
+    engine.connect_adapter(
+        Box::new(OpenPort2Adapter::new_medg981(PathBuf::new(), "fixture".into()).with_session(Box::new(MedgWorker(ready.clone())))),
+        &ids,
+    ).unwrap();
+    engine.start_recording(&path).unwrap();
+    ready.store(true, Ordering::Release);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut emitted = std::collections::HashMap::new();
+    while ids.iter().any(|id| emitted.get(id).copied().unwrap_or(0) < 2) {
+        match receive.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap() {
+            EngineEvent::Sample(sample) => *emitted.entry(sample.signal_id).or_insert(0) += 1,
+            EngineEvent::Error(message) => panic!("live MEDG recording failed: {message}"),
+            _ => {}
+        }
+    }
+    engine.stop_recording().unwrap();
+    engine.disconnect().unwrap();
+    let recording = crate::read_recording(&path).unwrap();
+    assert!(ids.iter().all(|id| recording.samples.iter().any(|sample| sample.signal_id == *id)));
+    assert!(recording.samples.iter().all(|sample| sample.ecu_id.as_deref() == Some("7E8")));
+    std::fs::remove_file(path).unwrap();
 }
 
 fn payload(ecu_id: &str, bytes: &[u8]) -> Mode01Payload {
@@ -711,6 +814,8 @@ impl WorkerSession for ProgressSession {
             WorkerRequest::Identify { .. } => "version_read",
             WorkerRequest::Connect { .. } => "filter_setup",
             WorkerRequest::ConnectSubaruSsm { .. } => "filter_setup",
+            WorkerRequest::ConnectMedg981 { .. } => "medg_strategy_verification",
+            WorkerRequest::ReadMedg981 { .. } => "medg_read",
             WorkerRequest::DiscoverMode01 => "mode01_discovery",
             WorkerRequest::ReadMode01 { .. } => "pid_read",
             WorkerRequest::ReadMode09 { .. } => "mode09_identity_read",

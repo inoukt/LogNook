@@ -364,6 +364,9 @@ pub enum AgentAdapterChoice {
     OpenPort2SubaruSsm {
         provider_id: String,
     },
+    OpenPort2Medg981 {
+        provider_id: String,
+    },
     Candlelight {
         id: String,
         interface_number: u8,
@@ -1222,6 +1225,16 @@ mod tests {
         assert!(schema.contains("apply_resume"));
         assert!(schema.contains("profile_revision"));
         assert!(schema.contains("recognize"));
+    }
+
+    #[test]
+    fn native_medg_connect_accepts_only_a_provider_as_adapter_input() {
+        assert!(matches!(
+            decode_request(br#"{"action":"connect_adapter","choice":{"kind":"open_port2_medg981","provider_id":"tactrix-openport2"},"log_signal_ids":[],"profile_standby":false}"#).unwrap(),
+            AgentRequest::ConnectAdapter { choice: AgentAdapterChoice::OpenPort2Medg981 { provider_id }, .. }
+                if provider_id == "tactrix-openport2"
+        ));
+        assert!(decode_request(br#"{"action":"connect_adapter","choice":{"kind":"open_port2_medg981","provider_id":"tactrix-openport2","request":"2300"},"log_signal_ids":[],"profile_standby":false}"#).is_err());
     }
 
     #[test]

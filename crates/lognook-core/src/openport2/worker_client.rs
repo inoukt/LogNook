@@ -104,6 +104,8 @@ fn worker_timeout_message(request: &WorkerRequest, timeout: Duration) -> String 
         WorkerRequest::Identify { .. } => "adapter identification".to_owned(),
         WorkerRequest::Connect { .. } => "J2534 channel setup".to_owned(),
         WorkerRequest::ConnectSubaruSsm { .. } => "Subaru SSM K-Line setup".to_owned(),
+        WorkerRequest::ConnectMedg981 { .. } => "MEDG9.8.1 strategy verification and setup".to_owned(),
+        WorkerRequest::ReadMedg981 { item } => format!("MEDG9.8.1 {item:?} read"),
         WorkerRequest::DiscoverMode01 => "Mode 01 PID discovery".to_owned(),
         WorkerRequest::ReadMode01 { pid } => format!("Mode 01 PID {pid:02X} read"),
         WorkerRequest::ReadMode09 { pid } => format!("Mode 09 PID {pid:02X} identity read"),
@@ -152,7 +154,8 @@ impl WorkerSession for WorkerClient {
             WorkerRequest::DiscoverMode01 => DISCOVERY_TIMEOUT,
             WorkerRequest::Identify { .. }
             | WorkerRequest::Connect { .. }
-            | WorkerRequest::ConnectSubaruSsm { .. } => SETUP_TIMEOUT,
+            | WorkerRequest::ConnectSubaruSsm { .. }
+            | WorkerRequest::ConnectMedg981 { .. } => SETUP_TIMEOUT,
             WorkerRequest::ReadSubaruSsmAddresses { .. } => SUBARU_SSM_TIMEOUT,
             WorkerRequest::ReadMode09 { .. } | WorkerRequest::ReadMode06 { .. } => IDENTITY_TIMEOUT,
             WorkerRequest::ReadStandardDtc { .. } => IDENTITY_TIMEOUT,
@@ -325,7 +328,8 @@ impl WorkerClient {
                         WorkerRequest::Identify { provider_id } => {
                             ("identify", Some(provider_id.clone()))
                         }
-                        WorkerRequest::Connect { provider_id } => {
+                        WorkerRequest::Connect { provider_id }
+                        | WorkerRequest::ConnectMedg981 { provider_id } => {
                             ("connect", Some(provider_id.clone()))
                         }
                         WorkerRequest::Disconnect => ("disconnect", None),
@@ -382,9 +386,11 @@ fn worker_adapter_id(request: &WorkerRequest) -> String {
     match request {
         WorkerRequest::Identify { provider_id }
         | WorkerRequest::Connect { provider_id }
-        | WorkerRequest::ConnectSubaruSsm { provider_id } => provider_id.clone(),
+        | WorkerRequest::ConnectSubaruSsm { provider_id }
+        | WorkerRequest::ConnectMedg981 { provider_id } => provider_id.clone(),
         WorkerRequest::ListProviders => "openport2:provider-discovery".into(),
         WorkerRequest::DiscoverMode01
+        | WorkerRequest::ReadMedg981 { .. }
         | WorkerRequest::ReadMode01 { .. }
         | WorkerRequest::ReadMode09 { .. }
         | WorkerRequest::ReadMode06 { .. }
@@ -398,6 +404,7 @@ fn worker_adapter_id(request: &WorkerRequest) -> String {
 
 fn worker_route(request: &WorkerRequest) -> String {
     match request {
+        WorkerRequest::ReadMedg981 { item } => format!("7E0>7E8 MEDG9.8.1 {item:?}"),
         WorkerRequest::ReadMode01 { pid } => format!("Mode 01 PID {pid:02X}"),
         WorkerRequest::ReadMode09 { pid } => {
             format!("7DF functional Mode 09 PID {pid:02X}")
@@ -434,7 +441,8 @@ fn worker_route(request: &WorkerRequest) -> String {
         ),
         WorkerRequest::Identify { provider_id }
         | WorkerRequest::Connect { provider_id }
-        | WorkerRequest::ConnectSubaruSsm { provider_id } => provider_id.clone(),
+        | WorkerRequest::ConnectSubaruSsm { provider_id }
+        | WorkerRequest::ConnectMedg981 { provider_id } => provider_id.clone(),
         WorkerRequest::ListProviders => "provider_discovery".into(),
         WorkerRequest::DiscoverMode01 => "Mode 01 supported-PID discovery".into(),
         WorkerRequest::Disconnect => "disconnect".into(),

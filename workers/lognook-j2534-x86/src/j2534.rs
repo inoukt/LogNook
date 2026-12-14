@@ -284,6 +284,17 @@ pub(crate) trait PassThruApi {
         timeout_ms: u32,
         expected_ecu: Option<u16>,
     ) -> Result<Vec<Mode01Payload>, J2534Failure>;
+    fn read_medg981(
+        &mut self,
+        _channel: u32,
+        _request: &[u8],
+        _timeout_ms: u32,
+    ) -> Result<Vec<u8>, J2534Failure> {
+        Err(J2534Failure::new(
+            WorkerErrorKind::ChannelFailed,
+            "MEDG9.8.1 diagnostic reads are unavailable",
+        ))
+    }
     fn read_mode06(
         &mut self,
         channel: u32,
@@ -318,6 +329,70 @@ pub(crate) trait PassThruApi {
 pub(crate) struct SubaruSsmExchange {
     pub response_frame: Vec<u8>,
     pub latency_us: u64,
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+fn medg_response(
+    message: &J2534Message,
+    request: &[u8],
+) -> Result<Option<Vec<u8>>, J2534Failure> {
+    let ignored_status = RX_STATUS_TX_MSG_TYPE | RX_STATUS_START_OF_MESSAGE | RX_STATUS_RX_BREAK
+        | RX_STATUS_ISO15765_ADDR_TYPE | RX_STATUS_CAN_29BIT_ID;
+    if message.protocol_id != ISO15765_PROTOCOL_ID || message.rx_status & ignored_status != 0 {
+        return Ok(None);
+    }
+    let Some(bytes) = message.data.get(..message.data_size as usize) else {
+        return Err(J2534Failure::new(WorkerErrorKind::MalformedResponse, "Invalid MEDG ISO-TP message size"));
+    };
+    let Some((route, payload)) = bytes.split_at_checked(4) else {
+        return Ok(None);
+    };
+    if route != 0x7e8_u32.to_be_bytes() {
+        return Ok(None);
+    }
+    if let [0x7f, service, code] = payload
+        && *service == request[0]
+    {
+        if *code == 0x78 {
+            return Ok(None);
+        }
+        return Err(J2534Failure::new(
+            WorkerErrorKind::NoResponse,
+            format!("MEDG ECU rejected service {service:02X} with NRC {code:02X}"),
+        ));
+    }
+    match (request, payload) {
+        ([0x01, pid], [0x41, echoed, data]) if pid == echoed => Ok(Some(vec![*data])),
+        ([0x23, 0x14, _, _, _, _, len], [0x63, data @ ..]) if data.len() == usize::from(*len) => {
+            Ok(Some(data.to_vec()))
+        }
+        ([0x10, sub], [0x50, echoed, ..]) if sub == echoed => Ok(Some(payload.to_vec())),
+        ([0x3e, 0x00], [0x7e, 0x00]) => Ok(Some(Vec::new())),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn medg_replies_match_the_pcm_route_pid_and_exact_memory_length() {
+    fn response(route: u32, payload: &[u8]) -> J2534Message {
+        let mut frame = J2534Message {
+            protocol_id: ISO15765_PROTOCOL_ID,
+            data_size: (4 + payload.len()) as u32,
+            ..Default::default()
+        };
+        frame.data[..4].copy_from_slice(&route.to_be_bytes());
+        frame.data[4..4 + payload.len()].copy_from_slice(payload);
+        frame
+    }
+    let map = [1, 0x0b];
+    assert_eq!(medg_response(&response(0x7e8, &[0x41, 0x0b, 142]), &map).unwrap(), Some(vec![142]));
+    assert!(medg_response(&response(0x7e9, &[0x41, 0x0b, 142]), &map).unwrap().is_none());
+    assert!(medg_response(&response(0x7e8, &[0x41, 0x33, 102]), &map).unwrap().is_none());
+    let ignition = [0x23, 0x14, 0, 0x80, 0x71, 0xe4, 5];
+    assert!(medg_response(&response(0x7e8, &[0x63, 0xc0, 0, 0, 0]), &ignition).unwrap().is_none());
+    assert!(medg_response(&response(0x7e8, &[0x7f, 0x23, 0x78]), &ignition).unwrap().is_none());
+    assert_eq!(medg_response(&response(0x7e8, &[0x63, 0x41, 0x60, 0, 0, 0]), &ignition).unwrap(), Some(vec![0x41, 0x60, 0, 0, 0]));
 }
 
 pub(crate) fn decode_mode01_message(
@@ -801,7 +876,7 @@ mod dynamic {
         decode_mode09_batch, decode_oem_candidate_message, decode_standard_dtc_api_error_messages,
         decode_standard_dtc_batch, filter_standard_pid_responses,
         is_standard_obd_flow_control_route, j2534_message_has_data, matching_physical_reply,
-        mode01_request_id, mode09_request_id, no_response_diagnostic,
+        medg_response, mode01_request_id, mode09_request_id, no_response_diagnostic,
         no_response_mode09_diagnostic, oem_candidate_failure_response,
         oem_candidate_request_message, retain_standard_dtc_failure, standard_dtc_request,
         SubaruSsmExchange, timeout_left_messages_unfilled,
@@ -1734,6 +1809,58 @@ mod dynamic {
         fn disconnect(&mut self, channel: u32) -> Result<(), J2534Failure> {
             let status = unsafe { (self.disconnect)(channel) };
             self.check("PassThruDisconnect", status)
+        }
+
+        fn read_medg981(
+            &mut self,
+            channel: u32,
+            request: &[u8],
+            timeout_ms: u32,
+        ) -> Result<Vec<u8>, J2534Failure> {
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            let mut message = J2534Message::default();
+            message.protocol_id = ISO15765_PROTOCOL_ID;
+            message.tx_flags = ISO15765_FRAME_PAD;
+            message.data_size = (4 + request.len()) as u32;
+            message.data[..4].copy_from_slice(&0x7e0_u32.to_be_bytes());
+            message.data[4..4 + request.len()].copy_from_slice(request);
+            let mut count = 1;
+            let status = unsafe { (self.write_messages)(channel, &mut message, &mut count, timeout_ms) };
+            self.check("PassThruWriteMsgs(MEDG9.8.1)", status)?;
+            if count != 1 {
+                return Err(J2534Failure::new(WorkerErrorKind::PassThruFailed, "OpenPort did not accept the MEDG request"));
+            }
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let mut response = J2534Message::default();
+                let mut count = 1;
+                let remaining_ms = remaining.as_millis().clamp(1, u128::from(timeout_ms)) as u32;
+                let status = unsafe { (self.read_messages)(channel, &mut response, &mut count, remaining_ms) };
+                if timeout_left_messages_unfilled(status, std::slice::from_ref(&response)) {
+                    break;
+                }
+                match classify_read_batch(status, count, 1).map_err(|kind| {
+                    J2534Failure::new(kind, "OpenPort returned an invalid MEDG message count")
+                })? {
+                    ReadBatch::Messages { stop_after, .. } => {
+                        if let Some(data) = medg_response(&response, request)? {
+                            return Ok(data);
+                        }
+                        if stop_after {
+                            break;
+                        }
+                    }
+                    ReadBatch::Retry => thread::sleep(Duration::from_millis(1)),
+                    ReadBatch::Stop => break,
+                    ReadBatch::ApiError(status) => return Err(self.call_error(
+                        WorkerErrorKind::PassThruFailed, "PassThruReadMsgs(MEDG9.8.1)", status,
+                    )),
+                }
+            }
+            Err(J2534Failure::new(WorkerErrorKind::Timeout, "MEDG ECU response timed out"))
         }
 
         fn close_device(&mut self, device: u32) -> Result<(), J2534Failure> {

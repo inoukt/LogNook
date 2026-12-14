@@ -1,5 +1,11 @@
 # LogNook project status
 
+- 2026-12-14: **OpenPort 2 → MEDG9.8.1 tuning** now reads measured manifold boost,
+  global knock correction, and cylinder 1 delivered ignition from the ECU. The
+  typed Agent Access connection uses the same worker and recording pipeline. The
+  direct mode verifies the MEDG strategy in an extended diagnostic session and
+  uses fixed measurement reads. Measured delivery rates are pending a connected test.
+
 - 2026-12-14: Added the **MEDG fast log** source. Follow a current laptop-kit CSV to
   show measured manifold boost, global knock correction, and cylinder 1 delivered
   ignition in the regular graphs and record them to a `.lognook` session. Each

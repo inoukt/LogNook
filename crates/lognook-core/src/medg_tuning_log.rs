@@ -51,7 +51,7 @@ impl MedgTuningLogAdapter {
     }
 }
 
-fn signal_defs() -> Vec<SignalDefinition> {
+pub(crate) fn medg_signal_definitions() -> Vec<SignalDefinition> {
     [
         (
             MEDG_TUNING_SIGNAL_IDS[0],
@@ -181,7 +181,7 @@ impl HardwareAdapter for MedgTuningLogAdapter {
             protocol: "MEDG981 tuning log CSV (read-only)".into(),
             read_only: true,
             diagnostics: Default::default(),
-            supported_signals: signal_defs(),
+            supported_signals: medg_signal_definitions(),
         })
     }
     fn read_samples(&mut self, _signals: &[SignalDefinition]) -> Result<Vec<Sample>, LogNookError> {

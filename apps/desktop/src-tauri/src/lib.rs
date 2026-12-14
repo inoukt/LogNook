@@ -173,6 +173,7 @@ pub fn run() {
             commands::identify_openport2,
             commands::connect_openport2,
             commands::connect_openport2_ssm,
+            commands::connect_openport2_medg981,
             commands::available_can_adapters,
             commands::choose_can_capture_save_path,
             commands::choose_can_capture_open_path,

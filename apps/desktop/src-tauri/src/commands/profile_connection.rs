@@ -29,6 +29,7 @@ pub(crate) fn connect_profile_adapter_shared(
             Box::new(OpenPort2Adapter::new(super::worker_path()?, provider_id)),
         ),
         AgentAdapterChoice::OpenPort2SubaruSsm { .. } => return Err("Subaru SSM K-Line is a measurement connection; use connect_adapter instead of vehicle-profile recognition".into()),
+        AgentAdapterChoice::OpenPort2Medg981 { .. } => return Err("Use connect_adapter without profile standby for MEDG9.8.1 tuning telemetry".into()),
         AgentAdapterChoice::Candlelight { .. } => return Err("Vehicle recognition uses an OBD connection; choose a manual CAN profile for CAN-only work".into()),
         AgentAdapterChoice::CandlelightObd { .. } => return Err("Candlelight OBD currently supports generic Mode 01 logging but not VIN or vehicle profile recognition; connect with the selected signals instead".into()),
     };

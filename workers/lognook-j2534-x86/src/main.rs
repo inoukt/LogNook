@@ -82,6 +82,14 @@ fn handle_request(
         kind: error.kind,
         message: error.message,
     };
+    if session.as_ref().is_some_and(session::J2534Session::is_medg981)
+        && !matches!(&request, WorkerRequest::ReadMedg981 { .. } | WorkerRequest::Disconnect)
+    {
+        return WorkerResponse::Error {
+            kind: WorkerErrorKind::ChannelFailed,
+            message: "MEDG9.8.1 mode accepts its dedicated telemetry reads and disconnect".into(),
+        };
+    }
     match request {
         WorkerRequest::ListProviders => {
             progress("provider_resolution");
@@ -162,6 +170,43 @@ fn handle_request(
                     *session = Some(opened);
                     WorkerResponse::Connected { identity }
                 }
+                Err(error) => failed(error),
+            }
+        }
+        WorkerRequest::ConnectMedg981 { provider_id } => {
+            if session.is_some() {
+                return WorkerResponse::Error {
+                    kind: WorkerErrorKind::ChannelFailed,
+                    message: "A J2534 provider is already connected".into(),
+                };
+            }
+            let result = (|| {
+                progress("provider_resolution");
+                let provider = registry::resolve_openport2_provider(&provider_id)?;
+                progress("dll_loading");
+                let api = DynamicJ2534::load(&provider.dll_path)?;
+                progress("passthru_open");
+                let mut opened = session::J2534Session::open(Box::new(api))?;
+                let identity = opened.connect_medg981_with_progress(progress)?;
+                Ok::<_, J2534Failure>((opened, identity))
+            })();
+            match result {
+                Ok((opened, identity)) => {
+                    *session = Some(opened);
+                    WorkerResponse::Connected { identity }
+                }
+                Err(error) => failed(error),
+            }
+        }
+        WorkerRequest::ReadMedg981 { item } => {
+            let Some(connected) = session.as_mut() else {
+                return WorkerResponse::Error {
+                    kind: WorkerErrorKind::ChannelFailed,
+                    message: "Connect in MEDG9.8.1 mode first".into(),
+                };
+            };
+            match connected.read_medg981(item) {
+                Ok(data) => WorkerResponse::Medg981Data { item, data },
                 Err(error) => failed(error),
             }
         }

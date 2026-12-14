@@ -1,3 +1,4 @@
+mod medg981;
 mod worker_client;
 
 use crate::{
@@ -294,6 +295,7 @@ pub struct OpenPort2Adapter {
     connected: bool,
     device: Option<DeviceDescriptor>,
     started: Option<Instant>,
+    medg: medg981::TuningMeasurements,
     ecu_id: Option<String>,
     supported_pids: HashSet<u8>,
     diagnostic_sink: DiagnosticSink,
@@ -305,6 +307,7 @@ enum OpenPort2Mode {
     #[default]
     ObdCan,
     SubaruSsm,
+    Medg981,
 }
 
 impl OpenPort2Adapter {
@@ -317,6 +320,7 @@ impl OpenPort2Adapter {
             connected: false,
             device: None,
             started: None,
+            medg: Default::default(),
             ecu_id: None,
             supported_pids: HashSet::new(),
             diagnostic_sink: noop_diagnostic_sink(),
@@ -327,6 +331,12 @@ impl OpenPort2Adapter {
     pub fn new_subaru_ssm(worker_path: PathBuf, provider_id: String) -> Self {
         let mut adapter = Self::new(worker_path, provider_id);
         adapter.mode = OpenPort2Mode::SubaruSsm;
+        adapter
+    }
+
+    pub fn new_medg981(worker_path: PathBuf, provider_id: String) -> Self {
+        let mut adapter = Self::new(worker_path, provider_id);
+        adapter.mode = OpenPort2Mode::Medg981;
         adapter
     }
 
@@ -353,6 +363,9 @@ impl OpenPort2Adapter {
             OpenPort2Mode::SubaruSsm => WorkerRequest::ConnectSubaruSsm {
                 provider_id: self.provider_id.clone(),
             },
+            OpenPort2Mode::Medg981 => WorkerRequest::ConnectMedg981 {
+                provider_id: self.provider_id.clone(),
+            },
         };
         let identity = match session.request_with_progress(request, &sink)? {
             WorkerResponse::Connected { identity } => identity,
@@ -362,6 +375,17 @@ impl OpenPort2Adapter {
         let device = device_descriptor(&self.provider_id, identity);
         self.device = Some(device.clone());
 
+        if self.mode == OpenPort2Mode::Medg981 {
+            self.started = Some(Instant::now());
+            self.medg = Default::default();
+            return Ok(ConnectionCapabilities {
+                device,
+                protocol: "MEDG9.8.1 via OpenPort 2.0 J2534".into(),
+                read_only: true,
+                diagnostics: crate::DiagnosticCapabilities::default(),
+                supported_signals: crate::medg_tuning_log::medg_signal_definitions(),
+            });
+        }
         if self.mode == OpenPort2Mode::SubaruSsm {
             self.started = Some(Instant::now());
             return Ok(ConnectionCapabilities {
@@ -1016,6 +1040,9 @@ impl HardwareAdapter for OpenPort2Adapter {
     }
 
     fn read_samples(&mut self, signals: &[SignalDefinition]) -> Result<Vec<Sample>, LogNookError> {
+        if self.mode == OpenPort2Mode::Medg981 {
+            return self.read_medg981_samples(signals);
+        }
         if self.mode == OpenPort2Mode::SubaruSsm {
             return if signals.is_empty() {
                 Ok(Vec::new())
@@ -1106,6 +1133,9 @@ impl HardwareAdapter for OpenPort2Adapter {
     }
 
     fn validate_oem_candidate_poll(&self, spec: &OemCandidateTrySpec) -> Result<(), LogNookError> {
+        if self.mode == OpenPort2Mode::Medg981 {
+            return Err(LogNookError::new("MEDG9.8.1 mode only accepts its dedicated telemetry channels"));
+        }
         if spec.candidate.service == "SSM-KWP" {
             if self.mode != OpenPort2Mode::SubaruSsm {
                 return Err(LogNookError::new(
@@ -1204,6 +1234,9 @@ impl HardwareAdapter for OpenPort2Adapter {
     }
 
     fn sample_interval(&self) -> std::time::Duration {
+        if self.mode == OpenPort2Mode::Medg981 {
+            return std::time::Duration::from_millis(20);
+        }
         // Each bounded, serialized J2534 exchange already waits for the ECU.
         // An extra cycle delay needlessly caps measured live response throughput.
         std::time::Duration::ZERO

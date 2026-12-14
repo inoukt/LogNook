@@ -126,6 +126,15 @@ pub struct SubaruSsmReadPayload {
     pub latency_us: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Medg981Read {
+    Map,
+    Baro,
+    Knock,
+    Ignition,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "type",
@@ -300,6 +309,12 @@ pub enum WorkerRequest {
     ConnectSubaruSsm {
         provider_id: String,
     },
+    ConnectMedg981 {
+        provider_id: String,
+    },
+    ReadMedg981 {
+        item: Medg981Read,
+    },
     DiscoverMode01,
     ReadMode01 {
         pid: u8,
@@ -360,6 +375,10 @@ pub enum WorkerResponse {
     },
     Connected {
         identity: J2534Identity,
+    },
+    Medg981Data {
+        item: Medg981Read,
+        data: Vec<u8>,
     },
     Mode01Responses {
         responses: Vec<Mode01Payload>,

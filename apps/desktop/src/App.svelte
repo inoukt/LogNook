@@ -9,7 +9,7 @@
   import SessionBrowser from "./SessionBrowser.svelte";
   import SessionShare from "./SessionShare.svelte";
   import { openAndActivateRecording } from "./sessionBrowser";
-  import { adapterLabel, connectionControlState, type AdapterKind } from "./connectionControls";
+  import { adapterLabel, connectionControlState, type AdapterKind, type OpenPortMode } from "./connectionControls";
   import AutomaticTriggerPanel from "./AutomaticTriggerPanel.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
   import DiagnosticsPanel from "./DiagnosticsPanel.svelte";
@@ -100,7 +100,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
   let openPortProviders: J2534Provider[] = [];
   let openPortProviderDiagnostics: string[] = [];
   let selectedOpenPortProvider = "";
-  let openPortMode: "obd_can" | "subaru_ssm" = "obd_can";
+  let openPortMode: OpenPortMode = "obd_can";
   let openPortIdentity: DeviceDescriptor | undefined;
   let canObdAdapters: CanDeviceCandidate[] = [];
   let selectedCanObdDeviceId = "";
@@ -314,12 +314,14 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
     canScanRunning,
     canIdReplayActive,
   );
+  $: medgDirectMode = selectedAdapter === "openport2" && openPortMode === "medg981";
+  $: medgMode = medgDirectMode || selectedAdapter === "medg_tuning_log";
   $: connectionControls = connectionControlState(selectedAdapter, {
     busy: busy || researchRunView.running,
     recording,
     replaying,
     hasSignals: logSignalIds.length > 0 && requestedAdapterSignals().length > 0,
-    profileStandby: (selectedAdapter !== "simulator" && selectedAdapter !== "candlelight_obd" && !(selectedAdapter === "openport2" && openPortMode === "subaru_ssm")) || (selectedAdapter === "simulator" && vehicleProfileMode),
+    profileStandby: (selectedAdapter !== "simulator" && selectedAdapter !== "candlelight_obd" && !medgMode && !(selectedAdapter === "openport2" && openPortMode === "subaru_ssm")) || (selectedAdapter === "simulator" && vehicleProfileMode),
     sxPort: selectedSxPort,
     sxIdentityMatches: sxIdentity?.path === selectedSxPort,
     openPortProvider: selectedOpenPortProvider,
@@ -348,9 +350,8 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
           description: "Recorded signal",
         };
       })
-    : selectedAdapter === "medg_tuning_log"
-      ? (activeConnectionCapabilities?.device.stable_id.startsWith("medg981-csv:")
-          ? activeConnectionCapabilities.supported_signals : [])
+    : medgMode
+      ? activeConnectionCapabilities?.supported_signals ?? []
       : [...signalCatalog, ...derivedOptions, ...researchSignalOptions, ...canSignalOptions];
   $: visibleSignals = graphSignalIds.flatMap((id) => {
     const signal = availableSignals.find((candidate) => candidate.id === id);
@@ -807,14 +808,22 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
       activeAdapterDescriptor = event.payload.device;
       activeConnectionCapabilities = event.payload;
       const family = event.payload.device.hardware_family.toLowerCase();
-      if (event.payload.device.stable_id.startsWith("medg981-csv:")) selectedAdapter = "medg_tuning_log";
-      else if (family.includes("simulator")) selectedAdapter = "simulator";
+      if (event.payload.protocol.startsWith("MEDG9.8.1")) {
+        selectedAdapter = "openport2";
+        selectedOpenPortProvider = event.payload.device.stable_id;
+        openPortMode = "medg981";
+        setMedgConnection(event.payload);
+      } else if (event.payload.device.stable_id.startsWith("medg981-csv:")) {
+        selectedAdapter = "medg_tuning_log";
+        setMedgConnection(event.payload);
+      } else if (family.includes("simulator")) selectedAdapter = "simulator";
       else if (family.includes("obdlink sx")) {
         selectedAdapter = "obdlink_sx";
         selectedSxPort = event.payload.device.path ?? selectedSxPort;
       } else if (family.includes("openport")) {
         selectedAdapter = "openport2";
         selectedOpenPortProvider = event.payload.device.stable_id;
+        openPortMode = event.payload.protocol.startsWith("Subaru SSM2") ? "subaru_ssm" : "obd_can";
       } else if (family.includes("a30")) {
         selectedAdapter = "a30";
         selectedBluetoothAddress = event.payload.device.path ?? selectedBluetoothAddress;
@@ -1036,6 +1045,13 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
 
   function connectOpenPort() {
     return run(async () => {
+      if (openPortMode === "medg981") {
+        const capabilities = await invoke<ConnectionCapabilities>("connect_openport2_medg981", {
+          providerId: selectedOpenPortProvider,
+        });
+        setMedgConnection(capabilities);
+        return;
+      }
       if (openPortMode === "subaru_ssm") {
         const capabilities = await invoke<ConnectionCapabilities>("connect_openport2_ssm", {
           providerId: selectedOpenPortProvider,
@@ -1141,23 +1157,27 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
   function followMedgTuningLog() {
     return run(async () => {
       const capabilities = await invoke<ConnectionCapabilities | null>("follow_medg_tuning_log");
-      if (!capabilities) return;
-      activeVehicleProject = null;
-      vehicleProjectStatus = null;
-      vehicleProjectPromptOpen = false;
-      vehicleProjectManualMode = false;
-      activeAdapterDescriptor = capabilities.device;
-      activeConnectionCapabilities = capabilities;
-      preMedgSelection = { log: logSignalIds, graph: liveGraphSignalIds ?? graphSignalIds };
-      logSignalIds = capabilities.supported_signals.map(({ id }) => id);
-      graphSignalIds = [...logSignalIds];
+      if (capabilities) setMedgConnection(capabilities);
     });
+  }
+
+  function setMedgConnection(capabilities: ConnectionCapabilities) {
+    activeVehicleProject = null;
+    vehicleProjectStatus = null;
+    vehicleProjectPromptOpen = false;
+    vehicleProjectManualMode = false;
+    activeAdapterDescriptor = capabilities.device;
+    activeConnectionCapabilities = capabilities;
+    preMedgSelection ??= { log: logSignalIds, graph: liveGraphSignalIds ?? graphSignalIds };
+    logSignalIds = capabilities.supported_signals.map(({ id }) => id);
+    graphSignalIds = [...logSignalIds];
+    if (session) liveGraphSignalIds = [...logSignalIds];
   }
 
   function connectSelectedAdapter() {
     if (selectedAdapter === "medg_tuning_log") return followMedgTuningLog();
     if (selectedAdapter === "candlelight_obd") return connectCanObd();
-    if (selectedAdapter === "openport2" && openPortMode === "subaru_ssm") return connectOpenPort();
+    if (selectedAdapter === "openport2" && openPortMode !== "obd_can") return connectOpenPort();
     if (selectedAdapter !== "simulator") return connectSelectedProfileAdapter();
     if (vehicleProfileMode) return connectSelectedProfileAdapter();
     return connect();
@@ -2487,6 +2507,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
               <select class="text-input protocol-select" bind:value={openPortMode} aria-label="OpenPort protocol mode" disabled={busy || recording || replaying || researchRunView.running}>
                 <option value="obd_can">OBD-II CAN</option>
                 <option value="subaru_ssm">Subaru SSM K-Line</option>
+                <option value="medg981">MEDG9.8.1 tuning</option>
               </select>
               <button class="button secondary adapter-refresh" onclick={refreshOpenPortProviders} disabled={busy || recording || replaying || researchRunView.running} title="Refresh registered 32-bit J2534 providers" aria-label="Refresh OpenPort providers">↻</button>
             {:else if selectedAdapter === "elm327" || selectedAdapter === "a30"}
@@ -2613,7 +2634,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
           onAddSubaruSignal={addSubaruSignal}
           selectedPort={selectedAdapter === "obdlink_sx" ? selectedSxPort : ""}
           selectedBluetoothAddress={selectedAdapter === "a30" || selectedAdapter === "elm327" ? selectedBluetoothAddress : ""}
-          selectedAdapter={selectedAdapter === "medg_tuning_log" ? undefined : selectedAdapter}
+          selectedAdapter={medgDirectMode || selectedAdapter === "medg_tuning_log" ? undefined : selectedAdapter}
           activeAdapter={activeAdapterDescriptor}
           connectionGeneration={obdConnected ? vehicleProfileStatus?.obd_connection_generation ?? null : null}
           onGraphCandidate={graphResearchCandidate}
@@ -2622,7 +2643,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
           canConnected={canWorkbenchStatus?.connected ?? false}
           canCandidateDisabled={!canTransmitEnabled(canWorkbenchStatus, canCaptureOpen) || busy || canScanRunning}
           onTryCanCandidate={startCanOemCandidate}
-          disabled={busy || !obdConnected || !activeAdapterDescriptor || selectedAdapter === "medg_tuning_log" || replaying || session !== null}
+          disabled={busy || !obdConnected || !activeAdapterDescriptor || medgMode || replaying || session !== null}
         />
         {/key}
         {/if}
@@ -2720,6 +2741,9 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
       {/if}
       {#if selectedAdapter === "medg_tuning_log"}
         <span class="status-info">Follow the CSV from the running MEDG logger. LogNook graphs and records new samples while the kit logger owns OpenPort.</span>
+      {/if}
+      {#if medgDirectMode}
+        <span class="status-info">LogNook connects through OpenPort and verifies the MEDG9.8.1 ECU strategy before logging.</span>
       {/if}
       {#if selectedAdapter === "candlelight_obd"}
         {#if canObdDiscoveryError}<span class="status-error" role="alert">Candlelight discovery failed: {canObdDiscoveryError}</span>{/if}

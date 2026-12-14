@@ -25,11 +25,17 @@ This checkout currently has no repository-wide `LICENSE` file. GitHub's [licensi
 
 ## MEDG981 tuning signals
 
-Start the current MEDG981 laptop-kit logger. In LogNook, choose **MEDG fast log** in
-the adapter picker, select **Follow live CSV**, and open the CSV the running logger
-shows. LogNook selects measured manifold boost, global knock correction, and
-cylinder 1 delivered ignition for the live graphs and ordinary recording controls.
-The kit logger owns OpenPort while this connection reads the file.
+For a direct connection, select **OpenPort 2**, choose the J2534 provider, select
+**MEDG9.8.1 tuning**, then use **Identify** and **Connect**. Close any other
+application using OpenPort first. LogNook opens the extended diagnostic session,
+verifies strategy `BA8A-14C204-KE`, and reads measured manifold boost, global knock
+correction, and cylinder 1 delivered ignition. Use **Record** or **Rec From
+Connect** to save them in a `.lognook` session. The graph reports each signal's
+observed rate. Build the 32-bit J2534 worker before testing a source checkout.
+
+To use the laptop-kit logger's capture, start that logger, select **MEDG fast log**
+in LogNook, choose **Follow live CSV**, and open the CSV shown by the running
+logger. The kit owns OpenPort while LogNook follows the file.
 
 Use the logger that emits `map_sample_s`, `knock_sample_s`, and
 `ignition_sample_s` for live following. These are independent observation times.

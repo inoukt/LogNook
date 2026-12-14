@@ -3,12 +3,13 @@ use lognook_j2534_protocol::{
     J2534Identity, MAX_SUBARU_SSM_ADDRESSES, Mode01Payload, Mode09Response,
     OemCandidateRequestKind, OemCandidateResponse, StandardDtcResponse, StandardDtcService,
     SubaruSsmReadPayload, WorkerErrorKind, is_supported_mode09_pid,
+    Medg981Read,
 };
 use lognook_j2534_protocol::subaru_ssm::{
     build_ecu_init, build_read_addresses, parse_ssm2_frame,
 };
 use std::collections::HashSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SSM2_ADDRESS_BATCH_SIZE: usize = 32;
 const SSM2_READ_TIMEOUT_MS: u32 = 2_500;
@@ -19,6 +20,8 @@ pub(crate) struct J2534Session {
     channel: Option<u32>,
     expected_ecu: Option<u16>,
     subaru_ssm: bool,
+    medg_keepalive_at: Option<Instant>,
+    medg_ram_timed_out: [bool; 2],
     initialized_ssm_ecus: HashSet<u8>,
 }
 
@@ -30,6 +33,8 @@ impl J2534Session {
             channel: None,
             expected_ecu: None,
             subaru_ssm: false,
+            medg_keepalive_at: None,
+            medg_ram_timed_out: [false; 2],
             initialized_ssm_ecus: HashSet::new(),
         };
         session.device = Some(session.api.open_device()?);
@@ -99,6 +104,74 @@ impl J2534Session {
         self.api.start_subaru_ssm_filter(channel)?;
         self.subaru_ssm = true;
         Ok(identity)
+    }
+
+    pub(crate) fn connect_medg981_with_progress(
+        &mut self,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<J2534Identity, J2534Failure> {
+        let identity = self.connect_with_progress(progress)?;
+        let channel = self.channel.expect("connected MEDG channel");
+        // Even a lost session-start reply can leave the ECU in the extended session.
+        self.medg_keepalive_at = Some(Instant::now() + Duration::from_millis(1_250));
+        progress("medg_extended_session");
+        self.api.read_medg981(channel, &[0x10, 0x03], 400)?;
+        progress("medg_strategy_verification");
+        let strategy = self.api.read_medg981(channel, &[0x23, 0x14, 0, 1, 0, 0x8b, 14], 500)?;
+        if strategy != b"BA8A-14C204-KE" {
+            return Err(J2534Failure::new(
+                WorkerErrorKind::MalformedResponse,
+                "ECU strategy does not match BA8A-14C204-KE",
+            ));
+        }
+        Ok(identity)
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    pub(crate) fn is_medg981(&self) -> bool {
+        self.medg_keepalive_at.is_some()
+    }
+
+    pub(crate) fn read_medg981(&mut self, item: Medg981Read) -> Result<Vec<u8>, J2534Failure> {
+        let keepalive_at = self.medg_keepalive_at.ok_or_else(|| {
+            J2534Failure::new(WorkerErrorKind::ChannelFailed, "Connect in MEDG9.8.1 mode before reading")
+        })?;
+        let channel = self.channel.expect("connected MEDG channel");
+        if Instant::now() >= keepalive_at {
+            self.api.read_medg981(channel, &[0x3e, 0], 120).map_err(|error| {
+                J2534Failure::new(WorkerErrorKind::ChannelFailed, format!("MEDG9.8.1 session keepalive failed: {error}"))
+            })?;
+            self.medg_keepalive_at = Some(Instant::now() + Duration::from_millis(1_250));
+        }
+        // Service 23 does not echo a RAM address. Different reply lengths distinguish
+        // these fields even if a timed-out response arrives during the next read.
+        let (request, ram_slot): (&[u8], Option<usize>) = match item {
+            Medg981Read::Map => (&[1, 0x0b], None),
+            Medg981Read::Baro => (&[1, 0x33], None),
+            Medg981Read::Knock => (&[0x23, 0x14, 0, 0x80, 0x70, 0xa8, 4], Some(0)),
+            Medg981Read::Ignition => (&[0x23, 0x14, 0, 0x80, 0x71, 0xe4, 5], Some(1)),
+        };
+        if let Some(index) = ram_slot
+            && self.medg_ram_timed_out[index]
+        {
+            return Err(J2534Failure::new(WorkerErrorKind::NoResponse, "MEDG memory reply timed out. Reconnect to resume this channel."));
+        }
+        match self.api.read_medg981(channel, request, 90) {
+            Ok(mut data) => {
+                if ram_slot.is_some() {
+                    data.truncate(4);
+                }
+                Ok(data)
+            }
+            Err(error) => {
+                if let Some(index) = ram_slot
+                    && matches!(error.kind, WorkerErrorKind::Timeout | WorkerErrorKind::MalformedResponse)
+                {
+                    self.medg_ram_timed_out[index] = true;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn read_subaru_ssm_addresses(
@@ -317,10 +390,15 @@ impl J2534Session {
         self.expected_ecu = None;
         self.subaru_ssm = false;
         self.initialized_ssm_ecus.clear();
-        if let Some(channel) = self.channel.take()
-            && let Err(error) = self.api.disconnect(channel)
-        {
-            eprintln!("OpenPort channel cleanup failed: {error}");
+        let medg = self.medg_keepalive_at.take().is_some();
+        self.medg_ram_timed_out = [false; 2];
+        if let Some(channel) = self.channel.take() {
+            if medg && let Err(error) = self.api.read_medg981(channel, &[0x10, 1], 120) {
+                eprintln!("MEDG9.8.1 session cleanup failed: {error}");
+            }
+            if let Err(error) = self.api.disconnect(channel) {
+                eprintln!("OpenPort channel cleanup failed: {error}");
+            }
         }
         if let Some(device) = self.device.take()
             && let Err(error) = self.api.close_device(device)
@@ -345,7 +423,7 @@ mod tests {
     use super::{J2534Session, PassThruApi};
     use crate::j2534::{J2534Failure, SubaruSsmExchange};
     use lognook_j2534_protocol::{
-        J2534Identity, Mode01Payload, Mode09Payload, Mode09Response, OemCandidatePayload,
+        J2534Identity, Medg981Read, Mode01Payload, Mode09Payload, Mode09Response, OemCandidatePayload,
         OemCandidateRequestKind, OemCandidateResponse, StandardDtcPayload, StandardDtcResponse,
         StandardDtcService, WorkerErrorKind,
     };
@@ -386,6 +464,18 @@ mod tests {
     }
 
     impl PassThruApi for FakeApi {
+        fn read_medg981(&mut self, _channel: u32, request: &[u8], _timeout_ms: u32) -> Result<Vec<u8>, J2534Failure> {
+            self.record(format!("medg:{}", super::hex_bytes(request)));
+            match request {
+                [0x10, sub] => Ok(vec![0x50, *sub]),
+                [0x23, 0x14, 0, 1, 0, 0x8b, 14] if self.fail_at == Some("wrong_medg_strategy") => Ok(b"BA8A-14C204-XX".to_vec()),
+                [0x23, 0x14, 0, 1, 0, 0x8b, 14] => Ok(b"BA8A-14C204-KE".to_vec()),
+                [0x23, 0x14, 0, 0x80, 0x70, 0xa8, 4] => Err(J2534Failure::new(WorkerErrorKind::Timeout, "knock fixture timeout")),
+                [0x23, 0x14, 0, 0x80, 0x71, 0xe4, 5] => Ok(vec![0x41, 0x60, 0, 0, 0x99]),
+                _ => panic!("unexpected MEDG fixture request {request:?}"),
+            }
+        }
+
         fn open_device(&mut self) -> Result<u32, J2534Failure> {
             self.record("open");
             self.fail("open")?;
@@ -620,6 +710,30 @@ mod tests {
             },
             calls,
         )
+    }
+
+    #[test]
+    fn medg_connection_restores_default_and_isolates_a_timed_out_memory_read() {
+        let (api, calls) = fake_api(None);
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        assert!(session.read_medg981(Medg981Read::Ignition).is_err());
+        session.connect_medg981_with_progress(&mut |_| {}).unwrap();
+        assert_eq!(session.read_medg981(Medg981Read::Knock).unwrap_err().kind, WorkerErrorKind::Timeout);
+        assert_eq!(session.read_medg981(Medg981Read::Knock).unwrap_err().kind, WorkerErrorKind::NoResponse);
+        assert_eq!(session.read_medg981(Medg981Read::Ignition).unwrap(), [0x41, 0x60, 0, 0]);
+        drop(session);
+        let calls = calls.lock().unwrap();
+        assert_eq!(&calls[4..], ["medg:1003", "medg:23140001008B0E", "medg:2314008070A804", "medg:2314008071E405", "medg:1001", "disconnect", "close"]);
+    }
+
+    #[test]
+    fn medg_strategy_mismatch_restores_default_on_connect_failure() {
+        let (api, calls) = fake_api(Some("wrong_medg_strategy"));
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        assert!(session.connect_medg981_with_progress(&mut |_| {}).unwrap_err().message.contains("strategy"));
+        drop(session);
+        let calls = calls.lock().unwrap();
+        assert_eq!(&calls[4..], ["medg:1003", "medg:23140001008B0E", "medg:1001", "disconnect", "close"]);
     }
 
     #[test]

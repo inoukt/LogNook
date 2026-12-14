@@ -138,7 +138,7 @@ impl LogNookAgent {
     }
 
     #[tool(
-        description = "Connect an explicitly selected source through its existing adapter owner. OpenPort choices include normal OBD-II CAN and a dedicated read-only Subaru SSM K-Line mode. Use the latter to graph manually selected SSM-KWP catalog signals; it does not enable standard OBD diagnostics. Set profile_standby=true for supported OBD connections that discover support and wait for vehicle recognition and explicit Resume. For Candlelight GS-USB OBD use can_obd so connect cancellation and status share its owner. Connecting never starts a scan or replay."
+        description = "Connect an explicitly selected source. OpenPort supports OBD-II CAN, Subaru SSM K-Line for selected SSM-KWP catalog signals, and MEDG9.8.1 tuning. MEDG9.8.1 opens an extended diagnostic session, verifies the ECU strategy, and defaults to measured boost, global knock correction, and delivered ignition. Use profile_standby=false for MEDG9.8.1 and Subaru SSM K-Line. Set profile_standby=true for supported OBD connections that discover support and wait for vehicle recognition and explicit Resume. For Candlelight GS-USB OBD use can_obd so cancellation and status share its owner. Connecting never starts a scan or replay."
     )]
     async fn connect_adapter(
         &self,
@@ -553,6 +553,7 @@ mod tests {
             .unwrap();
         let connect_schema = serde_json::to_string(connect.input_schema.as_ref()).unwrap();
         assert!(connect_schema.contains("open_port2_subaru_ssm"));
+        assert!(connect_schema.contains("open_port2_medg981"));
         assert!(connect.description.as_deref().unwrap().contains("Subaru SSM K-Line"));
         let subaru = tools
             .iter()
