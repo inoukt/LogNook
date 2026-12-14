@@ -211,6 +211,7 @@ pub fn run() {
             commands::compare_can_captures,
             commands::export_can_dbc_skeleton,
             commands::connect_simulator,
+            commands::medg_tuning::follow_medg_tuning_log,
             commands::connect_profile_adapter,
             commands::continue_profile_selection,
             commands::cancel_vehicle_profile_operations,

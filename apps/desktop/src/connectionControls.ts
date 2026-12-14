@@ -1,4 +1,4 @@
-export type AdapterKind = "simulator" | "obdlink_sx" | "openport2" | "elm327" | "a30" | "candlelight_obd";
+export type AdapterKind = "simulator" | "obdlink_sx" | "openport2" | "elm327" | "a30" | "candlelight_obd" | "medg_tuning_log";
 
 export type ConnectionControlInput = {
   busy: boolean;
@@ -23,11 +23,15 @@ export function adapterLabel(adapter: AdapterKind): string {
   if (adapter === "elm327") return "Bluetooth ELM327";
   if (adapter === "a30") return "Xtool A30/A30M";
   if (adapter === "candlelight_obd") return "Candlelight OBD (GS-USB)";
+  if (adapter === "medg_tuning_log") return "MEDG fast log";
   return "Simulator";
 }
 
 export function connectionControlState(adapter: AdapterKind, state: ConnectionControlInput) {
   const ready = !state.busy && !state.recording && !state.replaying;
+  if (adapter === "medg_tuning_log") {
+    return { identifyDisabled: true, connectDisabled: !ready, connectLabel: "Follow MEDG live CSV" };
+  }
   const hasAdapter = adapter === "simulator"
     || (adapter === "obdlink_sx" ? Boolean(state.sxPort)
       : adapter === "openport2" ? Boolean(state.openPortProvider)

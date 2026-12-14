@@ -1,5 +1,14 @@
 # LogNook project status
 
+- 2026-12-14: Added the **MEDG fast log** source. Follow a current laptop-kit CSV to
+  show measured manifold boost, global knock correction, and cylinder 1 delivered
+  ignition in the regular graphs and record them to a `.lognook` session. Each
+  channel uses its own observation timestamp. The kit logger owns OpenPort.
+  Vehicle validation of the new per-channel rates remains pending. See the
+  [MEDG tuning workflow](README.md#medg981-tuning-signals).
+  The native file picker is the operator's source-selection control. Agent Access
+  reads the connected samples and saved sessions through its existing log tools.
+
 - 2026-10-19: Source snapshot for the current version excludes the owner-supplied
   PIDs/CatalogV2 data pack and locally enriched PID SQLite database from Git
   publication, per docs/SUBARU_CATALOG.md. The enriched authoritative file remains

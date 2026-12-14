@@ -110,6 +110,12 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
   let canObdConnecting = false;
   let canObdCancelRequested = false;
   let canObdDiscoveryError = "";
+  const medgRecordingNames: Record<string, string> = {
+    medg_map_boost_psi: "Measured manifold boost",
+    medg_global_knock_correction: "Global knock correction",
+    medg_cylinder_1_ignition: "Cylinder 1 delivered ignition",
+  };
+  let preMedgSelection: { log: string[]; graph: string[] } | null = null;
   let selectedAdapter: AdapterKind = "simulator";
   let activeAdapterDescriptor: DeviceDescriptor | null = null;
   let activeConnectionCapabilities: ConnectionCapabilities | null = null;
@@ -337,12 +343,15 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
           ?? derivedOptions.find((signal) => signal.id === recorded.id);
         return known ?? {
           id: recorded.id,
-          name: recorded.id,
+          name: medgRecordingNames[recorded.id] ?? recorded.id,
           unit: recorded.unit,
           description: "Recorded signal",
         };
       })
-    : [...signalCatalog, ...derivedOptions, ...researchSignalOptions, ...canSignalOptions];
+    : selectedAdapter === "medg_tuning_log"
+      ? (activeConnectionCapabilities?.device.stable_id.startsWith("medg981-csv:")
+          ? activeConnectionCapabilities.supported_signals : [])
+      : [...signalCatalog, ...derivedOptions, ...researchSignalOptions, ...canSignalOptions];
   $: visibleSignals = graphSignalIds.flatMap((id) => {
     const signal = availableSignals.find((candidate) => candidate.id === id);
     return signal ? [signal] : [];
@@ -396,8 +405,8 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
     try {
       localStorage.setItem(workspacePreferencesKey, JSON.stringify({
         ...defaultWorkspacePreferences,
-        logSignalIds,
-        graphSignalIds: liveGraphSignalIds ?? graphSignalIds,
+        logSignalIds: preMedgSelection?.log ?? logSignalIds,
+        graphSignalIds: preMedgSelection?.graph ?? liveGraphSignalIds ?? graphSignalIds,
         graphMode,
         signalPickerVisible,
         statusHeight,
@@ -798,7 +807,8 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
       activeAdapterDescriptor = event.payload.device;
       activeConnectionCapabilities = event.payload;
       const family = event.payload.device.hardware_family.toLowerCase();
-      if (family.includes("simulator")) selectedAdapter = "simulator";
+      if (event.payload.device.stable_id.startsWith("medg981-csv:")) selectedAdapter = "medg_tuning_log";
+      else if (family.includes("simulator")) selectedAdapter = "simulator";
       else if (family.includes("obdlink sx")) {
         selectedAdapter = "obdlink_sx";
         selectedSxPort = event.payload.device.path ?? selectedSxPort;
@@ -831,6 +841,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
         : obdStatus;
     } else if (event.type === "disconnected") {
       obdConnected = false;
+      restorePreMedgSelection();
       logSignalIds = logSignalIds.filter((id) => !id.startsWith("subaru:"));
       vehicleProfileStatus = null;
       vehicleProfilePreview = null;
@@ -1127,7 +1138,24 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
     }
   }
 
+  function followMedgTuningLog() {
+    return run(async () => {
+      const capabilities = await invoke<ConnectionCapabilities | null>("follow_medg_tuning_log");
+      if (!capabilities) return;
+      activeVehicleProject = null;
+      vehicleProjectStatus = null;
+      vehicleProjectPromptOpen = false;
+      vehicleProjectManualMode = false;
+      activeAdapterDescriptor = capabilities.device;
+      activeConnectionCapabilities = capabilities;
+      preMedgSelection = { log: logSignalIds, graph: liveGraphSignalIds ?? graphSignalIds };
+      logSignalIds = capabilities.supported_signals.map(({ id }) => id);
+      graphSignalIds = [...logSignalIds];
+    });
+  }
+
   function connectSelectedAdapter() {
+    if (selectedAdapter === "medg_tuning_log") return followMedgTuningLog();
     if (selectedAdapter === "candlelight_obd") return connectCanObd();
     if (selectedAdapter === "openport2" && openPortMode === "subaru_ssm") return connectOpenPort();
     if (selectedAdapter !== "simulator") return connectSelectedProfileAdapter();
@@ -1621,6 +1649,14 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
     });
   }
 
+  function restorePreMedgSelection() {
+    if (!preMedgSelection) return;
+    logSignalIds = preMedgSelection.log;
+    if (session) liveGraphSignalIds = preMedgSelection.graph;
+    else graphSignalIds = preMedgSelection.graph;
+    preMedgSelection = null;
+  }
+
   function disconnect() {
     return run(async () => {
       if (vehicleProjectSaveTimer !== undefined) window.clearTimeout(vehicleProjectSaveTimer);
@@ -1632,6 +1668,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
       }
       await invoke("disconnect_obd");
       obdConnected = false;
+      restorePreMedgSelection();
       activeVehicleProject = null;
       vehicleProjectStatus = null;
       vehicleProjectPromptOpen = false;
@@ -2426,7 +2463,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
         <span class="toolbar-divider" aria-hidden="true"></span>
         <div class="toolbar-group connection-actions" role="group" aria-label="Connection and recording controls">
           {#if obdConnected}
-            <button class="button secondary" onclick={disconnect} disabled={busy || researchRunView.running}>Disconnect OBD</button>
+            <button class="button secondary" onclick={disconnect} disabled={busy || researchRunView.running}>{selectedAdapter === "medg_tuning_log" ? "Stop following" : "Disconnect OBD"}</button>
           {:else}
             <select class="text-input adapter-select" value={selectedAdapter} onchange={(event) => selectAdapter(event.currentTarget.value as AdapterKind)} aria-label="Adapter" disabled={busy || recording || replaying || researchRunView.running}>
               <option value="simulator">Simulator</option>
@@ -2435,6 +2472,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
               <option value="a30">Xtool A30/A30M</option>
               <option value="openport2">OpenPort 2</option>
               <option value="candlelight_obd">Candlelight OBD (GS-USB)</option>
+              <option value="medg_tuning_log">MEDG fast log</option>
             </select>
             {#if selectedAdapter === "obdlink_sx"}
               <select class="text-input port-select" bind:value={selectedSxPort} onchange={() => sxIdentity = undefined} aria-label="OBDLink SX serial port" disabled={busy || recording || sxPorts.length === 0 || replaying || researchRunView.running}>
@@ -2466,7 +2504,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
               <label class="adapter-number">Channel <input class="text-input" type="number" min="0" max="255" bind:value={canObdChannel} aria-label="CAN channel number" disabled={busy || recording || replaying || researchRunView.running} /></label>
               <button class="button secondary adapter-refresh" onclick={refreshCanObdAdapters} disabled={busy || recording || replaying || researchRunView.running} title="Refresh detected GS-USB devices" aria-label="Refresh Candlelight devices">↻</button>
             {/if}
-            {#if selectedAdapter !== "simulator"}
+            {#if selectedAdapter !== "simulator" && selectedAdapter !== "medg_tuning_log"}
               <button class="button secondary" onclick={selectedAdapter === "candlelight_obd" ? identifyCanObd : selectedAdapter === "openport2" ? identifyOpenPort : selectedAdapter === "obdlink_sx" ? identifySx : identifyBluetooth} disabled={connectionControls.identifyDisabled} title={`Identify ${adapterLabel(selectedAdapter)}`} aria-label={`Identify ${adapterLabel(selectedAdapter)}`}>Identify</button>
               {#if (selectedAdapter === "obdlink_sx" && sxIdentity?.path === selectedSxPort) || (selectedAdapter === "openport2" && openPortIdentity?.stable_id === selectedOpenPortProvider) || ((selectedAdapter === "elm327" || selectedAdapter === "a30") && bluetoothIdentityMatches) || (selectedAdapter === "candlelight_obd" && canObdIdentityMatches)}
                 <span class="adapter-identified" title={selectedAdapter === "openport2" ? openPortIdentity?.firmware : selectedAdapter === "obdlink_sx" ? sxIdentity?.firmware : selectedAdapter === "candlelight_obd" ? canObdIdentity?.device.hardware_family : bluetoothIdentity?.hardware_family}>Ready</span>
@@ -2475,7 +2513,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
             {#if canObdConnecting}
               <button class="button danger" type="button" onclick={cancelCanObdConnect} disabled={canObdCancelRequested}>{canObdCancelRequested ? "Cancelling…" : "Cancel Connect"}</button>
             {/if}
-            <button class="button primary" onclick={connectSelectedAdapter} disabled={connectionControls.connectDisabled} title={connectionControls.connectLabel} aria-label={connectionControls.connectLabel}>Connect</button>
+            <button class="button primary" onclick={connectSelectedAdapter} disabled={connectionControls.connectDisabled} title={connectionControls.connectLabel} aria-label={connectionControls.connectLabel}>{selectedAdapter === "medg_tuning_log" ? "Follow live CSV" : "Connect"}</button>
           {/if}
           {#if recording}
             <button class="button danger" onclick={stopRecording} disabled={busy || researchRunView.running} title="Stop recording" aria-label="Stop recording">Stop</button>
@@ -2575,7 +2613,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
           onAddSubaruSignal={addSubaruSignal}
           selectedPort={selectedAdapter === "obdlink_sx" ? selectedSxPort : ""}
           selectedBluetoothAddress={selectedAdapter === "a30" || selectedAdapter === "elm327" ? selectedBluetoothAddress : ""}
-          {selectedAdapter}
+          selectedAdapter={selectedAdapter === "medg_tuning_log" ? undefined : selectedAdapter}
           activeAdapter={activeAdapterDescriptor}
           connectionGeneration={obdConnected ? vehicleProfileStatus?.obd_connection_generation ?? null : null}
           onGraphCandidate={graphResearchCandidate}
@@ -2584,7 +2622,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
           canConnected={canWorkbenchStatus?.connected ?? false}
           canCandidateDisabled={!canTransmitEnabled(canWorkbenchStatus, canCaptureOpen) || busy || canScanRunning}
           onTryCanCandidate={startCanOemCandidate}
-          disabled={busy || !obdConnected || !activeAdapterDescriptor || replaying || session !== null}
+          disabled={busy || !obdConnected || !activeAdapterDescriptor || selectedAdapter === "medg_tuning_log" || replaying || session !== null}
         />
         {/key}
         {/if}
@@ -2679,6 +2717,9 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
       {#if selectedAdapter === "openport2"}
         {#if openPortProviders.length}<span class="status-info">{openPortProviders.length} eligible 32-bit J2534 provider(s) registered; Identify checks adapter availability.</span>{/if}
         {#each openPortProviderDiagnostics as diagnostic}<span class={openPortProviders.length ? "status-info" : "status-error"} role={openPortProviders.length ? undefined : "alert"}>{diagnostic}</span>{/each}
+      {/if}
+      {#if selectedAdapter === "medg_tuning_log"}
+        <span class="status-info">Follow the CSV from the running MEDG logger. LogNook graphs and records new samples while the kit logger owns OpenPort.</span>
       {/if}
       {#if selectedAdapter === "candlelight_obd"}
         {#if canObdDiscoveryError}<span class="status-error" role="alert">Candlelight discovery failed: {canObdDiscoveryError}</span>{/if}

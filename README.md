@@ -23,6 +23,21 @@ Saved sessions support Rename, Delete (with confirmation), Open folder, Save As 
 
 This checkout currently has no repository-wide `LICENSE` file. GitHub's [licensing guidance](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository) explains that a public repository without a license remains subject to default copyright rules. The owner wants free redistribution and modification while preventing paid resale; that policy is source-available, not legally open source under the standard definition. See the [licensing policy proposal](docs/licensing-policy-proposal.md). The OEM PID database has separate source and licensing requirements documented in [its project guide](PIDs/LogNook_PID_Master_v0_3/docs/03_SOURCES_LICENSING.md).
 
+## MEDG981 tuning signals
+
+Start the current MEDG981 laptop-kit logger. In LogNook, choose **MEDG fast log** in
+the adapter picker, select **Follow live CSV**, and open the CSV the running logger
+shows. LogNook selects measured manifold boost, global knock correction, and
+cylinder 1 delivered ignition for the live graphs and ordinary recording controls.
+The kit logger owns OpenPort while this connection reads the file.
+
+Use the logger that emits `map_sample_s`, `knock_sample_s`, and
+`ignition_sample_s` for live following. These are independent observation times.
+A value repeated in a later CSV row does not add another sample. Boost comes
+from measured MAP with barometric correction. Displayed sample rates depend on
+fresh measurements from the logger and vehicle. Archived CSV files can still be
+opened using the ordinary session import workflow.
+
 ## Build and run
 
 The optional owner-supplied [Subaru OEM catalog](docs/SUBARU_CATALOG.md) is searchable

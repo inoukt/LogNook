@@ -213,3 +213,19 @@ test("simulator connect does not depend on hardware identity", () => {
   assert.equal(state.identifyDisabled, true);
   assert.equal(state.connectDisabled, false);
 });
+
+test("MEDG fast log opens a capture without an adapter or preselected signals", () => {
+  const state = {
+    busy: false, recording: false, replaying: false, hasSignals: false,
+    sxPort: "", sxIdentityMatches: false, openPortProvider: "",
+    openPortIdentityMatches: false, bluetoothAddress: "", bluetoothIdentityMatches: false,
+  };
+  assert.equal(controls.adapterLabel("medg_tuning_log"), "MEDG fast log");
+  const available = controls.connectionControlState("medg_tuning_log", state);
+  assert.equal(available.connectLabel, "Follow MEDG live CSV");
+  assert.equal(available.connectDisabled, false);
+  assert.equal(available.identifyDisabled, true);
+  for (const key of ["busy", "recording", "replaying"]) {
+    assert.equal(controls.connectionControlState("medg_tuning_log", { ...state, [key]: true }).connectDisabled, true);
+  }
+});
