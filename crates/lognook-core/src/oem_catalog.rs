@@ -1,5 +1,7 @@
+use crate::OemCandidateDecodedValue;
 use rusqlite::{Connection, OpenFlags, Row, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub const SCION_XB_SOURCE_ID: &str = "OBDB_SCION_XB_DEFAULT";
@@ -127,6 +129,480 @@ pub struct OemVehicleProfile {
 pub struct OemPollPlan {
     pub(crate) vehicle_id: String,
     pub(crate) groups: Vec<Vec<OemCandidateTrySpec>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompiledOemValueFormat {
+    Unsigned,
+    Signed,
+    Enum,
+}
+
+#[derive(Deserialize)]
+struct CompiledDecoderJson {
+    #[serde(rename = "bix")]
+    bit_offset: Option<u32>,
+    #[serde(rename = "len")]
+    bit_length: Option<u32>,
+    #[serde(rename = "mul", default = "one")]
+    multiplier: f64,
+    #[serde(rename = "div", default = "one")]
+    divisor: f64,
+    #[serde(rename = "add", default)]
+    addend: f64,
+    #[serde(rename = "map")]
+    mapping: Option<HashMap<String, serde_json::Value>>,
+    #[serde(rename = "unit")]
+    unit: Option<String>,
+    #[serde(rename = "read_length", default)]
+    expected_data_len: Option<u32>,
+}
+
+/// Pre-parsed OEM decoder metadata so the acquisition hot loop never parses JSON per sample.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledOemDecoder {
+    error: Option<String>,
+    value_format: CompiledOemValueFormat,
+    service_is_ssm: bool,
+    unit: String,
+    formula: String,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    bit_offset: Option<u32>,
+    bit_length: Option<u32>,
+    decoder_bit_offset: Option<u32>,
+    decoder_bit_length: Option<u32>,
+    json_unit: Option<String>,
+    multiplier: f64,
+    divisor: f64,
+    addend: f64,
+    mapping: Option<HashMap<String, String>>,
+    expected_prefix: Option<Vec<u8>>,
+    pub(crate) expected_data_len: Option<usize>,
+    service_label: String,
+    identifier_label: String,
+}
+
+pub(crate) fn compile_oem_decoder(spec: &OemCandidateTrySpec) -> CompiledOemDecoder {
+    compile_oem_candidate_decoder(&spec.candidate, &spec.value_format)
+}
+
+pub(crate) fn compile_oem_candidate_decoder(
+    candidate: &OemCandidate,
+    value_format: &str,
+) -> CompiledOemDecoder {
+    let mut decoder = CompiledOemDecoder {
+        error: None,
+        value_format: CompiledOemValueFormat::Unsigned,
+        service_is_ssm: candidate.service == "SSM-KWP",
+        unit: candidate.unit.clone(),
+        formula: candidate.formula.clone(),
+        min_value: candidate.min_value,
+        max_value: candidate.max_value,
+        bit_offset: candidate.bit_offset,
+        bit_length: candidate.bit_length,
+        decoder_bit_offset: None,
+        decoder_bit_length: None,
+        json_unit: None,
+        multiplier: 1.0,
+        divisor: 1.0,
+        addend: 0.0,
+        mapping: None,
+        expected_prefix: None,
+        expected_data_len: None,
+        service_label: candidate.service.clone(),
+        identifier_label: candidate.identifier.clone(),
+    };
+    decoder.value_format = match value_format {
+        "uint" => CompiledOemValueFormat::Unsigned,
+        "signed" => CompiledOemValueFormat::Signed,
+        "enum" => CompiledOemValueFormat::Enum,
+        other => {
+            decoder.error = Some(format!("Unsupported candidate value format: {other}"));
+            return decoder;
+        }
+    };
+    let parsed: CompiledDecoderJson = match serde_json::from_str(&candidate.decoder_json) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            decoder.error = Some(format!("Candidate decoder JSON is invalid: {error}"));
+            return decoder;
+        }
+    };
+    decoder.bit_offset = candidate.bit_offset.or(parsed.bit_offset);
+    decoder.bit_length = candidate.bit_length.or(parsed.bit_length);
+    decoder.decoder_bit_offset = parsed.bit_offset;
+    decoder.decoder_bit_length = parsed.bit_length;
+    decoder.json_unit = parsed.unit.clone();
+    decoder.expected_data_len = parsed
+        .expected_data_len
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| (1..=512).contains(value))
+        .or_else(|| {
+            let offset = decoder.bit_offset?;
+            let length = decoder.bit_length?;
+            let bits = offset.checked_add(length)?;
+            ((1..=40).contains(&length) && bits <= 320).then_some((bits as usize).div_ceil(8))
+        });
+    decoder.multiplier = parsed.multiplier;
+    decoder.divisor = parsed.divisor;
+    decoder.addend = parsed.addend;
+    decoder.mapping = parsed.mapping.map(|mapping| {
+        mapping
+            .into_iter()
+            .filter_map(|(key, value)| {
+                compiled_enum_display_value(&value).map(|value| (key, value))
+            })
+            .collect()
+    });
+    if !decoder.service_is_ssm {
+        let Ok(service) = u8::from_str_radix(&candidate.service, 16) else {
+            decoder.error = Some("Candidate service is not hexadecimal".into());
+            return decoder;
+        };
+        if candidate.identifier.len() % 2 != 0 {
+            decoder.error = Some("Candidate identifier is not ASCII hexadecimal".into());
+            return decoder;
+        }
+        let mut prefix = vec![service.wrapping_add(0x40)];
+        for pair in candidate.identifier.as_bytes().chunks_exact(2) {
+            let Some(byte) = std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            else {
+                decoder.error = Some("Candidate identifier is not hexadecimal".into());
+                return decoder;
+            };
+            prefix.push(byte);
+        }
+        decoder.expected_prefix = Some(prefix);
+    }
+    decoder
+}
+
+fn compiled_enum_display_value(value: &serde_json::Value) -> Option<String> {
+    let mapped = value.get("value").or_else(|| value.get("description"))?;
+    Some(
+        mapped
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| mapped.to_string()),
+    )
+}
+
+/// Decodes a full OEM response payload (including service/identifier echo) without JSON parsing.
+pub(crate) fn decode_compiled_value(
+    decoder: &CompiledOemDecoder,
+    payload: &[u8],
+) -> Result<Option<OemCandidateDecodedValue>, String> {
+    if let Some(error) = &decoder.error {
+        return Err(error.clone());
+    }
+    let data = match &decoder.expected_prefix {
+        Some(prefix) => {
+            if payload.len() < prefix.len() || payload[..prefix.len()] != prefix[..] {
+                return Err(format!(
+                    "Positive response did not echo service {} identifier {}",
+                    decoder.service_label, decoder.identifier_label
+                ));
+            }
+            &payload[prefix.len()..]
+        }
+        None => payload,
+    };
+    decode_compiled_data(decoder, data)
+}
+
+/// Decodes already-unframed data bytes using the pre-parsed decoder.
+pub(crate) fn decode_compiled_data(
+    decoder: &CompiledOemDecoder,
+    data: &[u8],
+) -> Result<Option<OemCandidateDecodedValue>, String> {
+    if let Some(error) = &decoder.error {
+        return Err(error.clone());
+    }
+    let Some(bit_offset) = decoder.bit_offset else {
+        return Ok(None);
+    };
+    let Some(bit_length) = decoder.bit_length else {
+        return Ok(None);
+    };
+    if (!decoder.service_is_ssm
+        && decoder
+            .decoder_bit_offset
+            .is_some_and(|offset| offset != bit_offset))
+        || decoder
+            .decoder_bit_length
+            .is_some_and(|length| length != bit_length)
+        || !(1..=40).contains(&bit_length)
+        || bit_offset.saturating_add(bit_length) as usize > data.len().saturating_mul(8)
+        || decoder.divisor == 0.0
+        || !decoder.multiplier.is_finite()
+        || !decoder.divisor.is_finite()
+        || !decoder.addend.is_finite()
+        || decoder
+            .json_unit
+            .as_ref()
+            .is_some_and(|unit| unit != &decoder.unit)
+    {
+        return Err("Candidate decoder does not match the returned data range".into());
+    }
+    let mut raw = 0_u64;
+    for bit in bit_offset..bit_offset + bit_length {
+        let byte = data[(bit / 8) as usize];
+        let shift = 7 - bit % 8;
+        raw = (raw << 1) | u64::from((byte >> shift) & 1);
+    }
+    let raw_signed = if decoder.value_format == CompiledOemValueFormat::Signed
+        && raw & (1 << (bit_length - 1)) != 0
+    {
+        raw as i128 - (1_i128 << bit_length)
+    } else {
+        raw as i128
+    };
+    let raw_value = raw_signed.to_string();
+    if decoder.value_format == CompiledOemValueFormat::Enum {
+        let enum_value = decoder
+            .mapping
+            .as_ref()
+            .and_then(|mapping| mapping.get(&raw_value))
+            .cloned();
+        return Ok(Some(OemCandidateDecodedValue {
+            raw_value,
+            value: None,
+            enum_value,
+            unit: decoder.unit.clone(),
+            formula: decoder.formula.clone(),
+            within_catalog_range: None,
+        }));
+    }
+    let value = raw_signed as f64 * decoder.multiplier / decoder.divisor + decoder.addend;
+    if !value.is_finite() {
+        return Err("Candidate decoder produced a non-finite value".into());
+    }
+    let within_catalog_range = Some(
+        decoder.min_value.is_none_or(|min| value >= min)
+            && decoder.max_value.is_none_or(|max| value <= max),
+    );
+    Ok(Some(OemCandidateDecodedValue {
+        raw_value,
+        value: Some(value),
+        enum_value: None,
+        unit: decoder.unit.clone(),
+        formula: decoder.formula.clone(),
+        within_catalog_range,
+    }))
+}
+
+fn can_attach_mode22_batch_group(
+    existing: &[OemCandidateTrySpec],
+    incoming: &[OemCandidateTrySpec],
+) -> bool {
+    let (Some(first_existing), Some(first_incoming)) = (existing.first(), incoming.first()) else {
+        return false;
+    };
+    let fixed_mode22_spec = |spec: &OemCandidateTrySpec, route: &OemCandidateTrySpec| {
+        spec.candidate.service == "22"
+            && spec
+                .candidate
+                .request_header
+                .eq_ignore_ascii_case(&route.candidate.request_header)
+            && spec
+                .candidate
+                .response_header
+                .eq_ignore_ascii_case(&route.candidate.response_header)
+            && compile_oem_candidate_decoder(&spec.candidate, &spec.value_format)
+                .expected_data_len
+                .is_some()
+    };
+    if first_incoming.candidate.service != "22"
+        || !incoming.iter().all(|spec| {
+            fixed_mode22_spec(spec, first_incoming)
+                && spec
+                    .candidate
+                    .identifier
+                    .eq_ignore_ascii_case(&first_incoming.candidate.identifier)
+        })
+    {
+        return false;
+    }
+    if first_existing.candidate.service != "22"
+        || !existing
+            .iter()
+            .all(|spec| fixed_mode22_spec(spec, first_incoming))
+    {
+        return false;
+    }
+    let mut dids = std::collections::HashSet::new();
+    for spec in existing {
+        dids.insert(spec.candidate.identifier.to_ascii_uppercase());
+    }
+    dids.len() < 3 && !dids.contains(&first_incoming.candidate.identifier.to_ascii_uppercase())
+}
+
+/// Validates and unpacks one Mode 0x22 multi-DID positive response.
+///
+/// The response must be `62 <DID1> <data1> <DID2> <data2> ...` in the exact requested order,
+/// with the exact data length for each DID and no trailing bytes. Each returned inner slice keeps
+/// the canonical `[0x62, DID high, DID low, data...]` form expected by the candidate decoder.
+pub(crate) fn unpack_mode22_multi_did(
+    payload: &[u8],
+    expected: &[(u16, usize)],
+) -> Result<Vec<(u16, Vec<u8>)>, String> {
+    if payload.len() >= 2 && payload[0] == 0x7F && payload[1] == 0x22 {
+        let nrc = payload.get(2).copied().unwrap_or(0);
+        return Err(format!(
+            "Mode 22 multi-DID request returned negative response 7F 22 {nrc:02X}"
+        ));
+    }
+    if payload.first() != Some(&0x62) {
+        return Err("Mode 22 multi-DID response is missing positive service 0x62".into());
+    }
+    let mut cursor = 1_usize;
+    let mut unpacked = Vec::with_capacity(expected.len());
+    for (did, data_len) in expected {
+        let needed = cursor
+            .checked_add(2)
+            .and_then(|value| value.checked_add(*data_len))
+            .ok_or_else(|| "Mode 22 multi-DID response length overflow".to_string())?;
+        if payload.len() < needed {
+            return Err(format!(
+                "Mode 22 multi-DID response is truncated before DID {did:04X} (need {needed} bytes, got {})",
+                payload.len()
+            ));
+        }
+        let returned = u16::from_be_bytes([payload[cursor], payload[cursor + 1]]);
+        if returned != *did {
+            return Err(format!(
+                "Mode 22 multi-DID response DID order mismatch: expected {did:04X}, got {returned:04X}"
+            ));
+        }
+        let mut canonical = Vec::with_capacity(3 + *data_len);
+        canonical.push(0x62);
+        canonical.extend_from_slice(&payload[cursor..needed]);
+        unpacked.push((*did, canonical));
+        cursor = needed;
+    }
+    if cursor != payload.len() {
+        return Err(format!(
+            "Mode 22 multi-DID response has {} trailing byte(s)",
+            payload.len() - cursor
+        ));
+    }
+    Ok(unpacked)
+}
+
+pub(crate) fn mode22_batch_expected(
+    specs: &[OemCandidateTrySpec],
+) -> Result<Vec<(u16, usize)>, String> {
+    let Some(first) = specs.first() else {
+        return Err("Mode 22 multi-DID group is empty".into());
+    };
+    let mut expected: Vec<(u16, usize)> = Vec::new();
+    for spec in specs {
+        if spec.candidate.service != "22" {
+            return Err("Mode 22 multi-DID group contains a non-Mode 22 candidate".into());
+        }
+        if !spec
+            .candidate
+            .request_header
+            .eq_ignore_ascii_case(&first.candidate.request_header)
+            || !spec
+                .candidate
+                .response_header
+                .eq_ignore_ascii_case(&first.candidate.response_header)
+        {
+            return Err("Mode 22 multi-DID group spans more than one CAN route".into());
+        }
+        let did = u16::from_str_radix(&spec.candidate.identifier, 16).map_err(|_| {
+            format!(
+                "Mode 22 multi-DID candidate '{}' has an invalid identifier",
+                spec.candidate.candidate_id
+            )
+        })?;
+        let data_len = compile_oem_candidate_decoder(&spec.candidate, &spec.value_format)
+            .expected_data_len
+            .ok_or_else(|| {
+                format!(
+                    "Mode 22 candidate '{}' has no fixed response length",
+                    spec.candidate.name
+                )
+            })?;
+        if let Some((_, existing_len)) = expected.iter().find(|(existing, _)| *existing == did) {
+            if *existing_len != data_len {
+                return Err(format!(
+                    "Mode 22 multi-DID candidates sharing DID {did:04X} declare different data lengths"
+                ));
+            }
+        } else {
+            if expected.len() >= 3 {
+                return Err("Mode 22 multi-DID group cannot contain more than 3 distinct DIDs".into());
+            }
+            expected.push((did, data_len));
+        }
+    }
+    if expected.len() < 2 {
+        return Err("Mode 22 multi-DID group needs at least 2 distinct DIDs".into());
+    }
+    Ok(expected)
+}
+
+pub(crate) fn oem_group_route(group: &[OemCandidateTrySpec]) -> Option<(String, String)> {
+    let first = group.first()?;
+    Some((
+        first.candidate.request_header.to_ascii_uppercase(),
+        first.candidate.response_header.to_ascii_uppercase(),
+    ))
+}
+
+pub(crate) fn is_multi_did_group(group: &[OemCandidateTrySpec]) -> bool {
+    let Some(first) = group.first() else {
+        return false;
+    };
+    if first.candidate.service != "22" {
+        return false;
+    }
+    let mut dids = Vec::new();
+    for spec in group {
+        if spec.candidate.service != "22"
+            || !spec
+                .candidate
+                .request_header
+                .eq_ignore_ascii_case(&first.candidate.request_header)
+            || !spec
+                .candidate
+                .response_header
+                .eq_ignore_ascii_case(&first.candidate.response_header)
+        {
+            return false;
+        }
+        let Ok(did) = u16::from_str_radix(&spec.candidate.identifier, 16) else {
+            return false;
+        };
+        if !dids.contains(&did) {
+            dids.push(did);
+        }
+    }
+    dids.len() >= 2
+}
+
+pub(crate) fn split_multi_did_group(
+    group: &[OemCandidateTrySpec],
+) -> Vec<Vec<OemCandidateTrySpec>> {
+    let mut subgroups: Vec<Vec<OemCandidateTrySpec>> = Vec::new();
+    for spec in group {
+        let key = spec.candidate.identifier.to_ascii_uppercase();
+        if let Some(existing) = subgroups.iter_mut().find(|subgroup| {
+            subgroup
+                .first()
+                .is_some_and(|first| first.candidate.identifier.eq_ignore_ascii_case(&key))
+        }) {
+            existing.push(spec.clone());
+        } else {
+            subgroups.push(vec![spec.clone()]);
+        }
+    }
+    subgroups
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -460,7 +936,7 @@ impl OemCatalog {
             ));
         }
         let mut unique = std::collections::HashSet::new();
-        let mut groups: Vec<Vec<OemCandidateTrySpec>> = Vec::new();
+        let mut exact_groups: Vec<Vec<OemCandidateTrySpec>> = Vec::new();
         let mut group_keys: Vec<(String, String, String, String)> = Vec::new();
         for candidate_id in candidate_ids {
             if !unique.insert(candidate_id.as_str()) {
@@ -483,11 +959,22 @@ impl OemCatalog {
                 candidate.identifier.to_ascii_uppercase(),
             );
             if let Some(index) = group_keys.iter().position(|existing| existing == &key) {
-                groups[index].push(spec);
+                exact_groups[index].push(spec);
             } else {
                 group_keys.push(key);
-                groups.push(vec![spec]);
+                exact_groups.push(vec![spec]);
             }
+        }
+        let mut groups: Vec<Vec<OemCandidateTrySpec>> = Vec::new();
+        for group in exact_groups {
+            if let Some(existing) = groups
+                .iter_mut()
+                .find(|existing| can_attach_mode22_batch_group(existing, &group))
+            {
+                existing.extend(group);
+                continue;
+            }
+            groups.push(group);
         }
         Ok(OemPollPlan { vehicle_id, groups })
     }
@@ -1124,5 +1611,51 @@ mod tests {
         let spec = catalog.scion_xb_mode21_probe().unwrap();
         assert_eq!(spec.source_blob_sha, SCION_XB_BLOB_SHA);
         assert_eq!(spec.channels.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod mode22_batch_tests {
+    use super::unpack_mode22_multi_did;
+
+    #[test]
+    fn unpack_mode22_multi_did_returns_canonical_slices_for_three_dids() {
+        let expected = [(0xF40C, 1), (0xF40D, 1), (0xF405, 1)];
+        let payload = [
+            0x62, 0xF4, 0x0C, 0x10, 0xF4, 0x0D, 0x20, 0xF4, 0x05, 0x30,
+        ];
+        let unpacked = unpack_mode22_multi_did(&payload, &expected).unwrap();
+        assert_eq!(
+            unpacked,
+            vec![
+                (0xF40C, vec![0x62, 0xF4, 0x0C, 0x10]),
+                (0xF40D, vec![0x62, 0xF4, 0x0D, 0x20]),
+                (0xF405, vec![0x62, 0xF4, 0x05, 0x30]),
+            ]
+        );
+    }
+
+    #[test]
+    fn unpack_mode22_multi_did_rejects_truncated_wrong_order_trailing_and_negative() {
+        let expected = [(0xF40C, 1), (0xF40D, 1), (0xF405, 1)];
+        let truncated = [0x62, 0xF4, 0x0C, 0x10, 0xF4, 0x0D, 0x20, 0xF4, 0x05];
+        assert!(unpack_mode22_multi_did(&truncated, &expected)
+            .unwrap_err()
+            .contains("truncated"));
+        let wrong_order = [
+            0x62, 0xF4, 0x0D, 0x20, 0xF4, 0x0C, 0x10, 0xF4, 0x05, 0x30,
+        ];
+        assert!(unpack_mode22_multi_did(&wrong_order, &expected)
+            .unwrap_err()
+            .contains("DID order mismatch"));
+        let trailing = [
+            0x62, 0xF4, 0x0C, 0x10, 0xF4, 0x0D, 0x20, 0xF4, 0x05, 0x30, 0x00,
+        ];
+        assert!(unpack_mode22_multi_did(&trailing, &expected)
+            .unwrap_err()
+            .contains("trailing"));
+        assert!(unpack_mode22_multi_did(&[0x7F, 0x22, 0x13], &expected)
+            .unwrap_err()
+            .contains("7F 22 13"));
     }
 }

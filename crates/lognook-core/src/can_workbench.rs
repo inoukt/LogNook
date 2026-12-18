@@ -616,6 +616,8 @@ pub trait CanTransport: Send + 'static {
     ) -> Result<Option<CanTransportEvent>, CanTransportError>;
     fn transmit(&mut self, frame: &CanFrame) -> Result<u32, CanTransportError>;
     fn stop(&mut self) -> Result<(), CanTransportError>;
+    /// Non-blocking discard of stale queued RX events before a diagnostic TX.
+    fn drain_rx(&mut self) {}
 }
 
 impl CanTransport for CandlelightTransport {
@@ -690,6 +692,10 @@ impl CanTransport for CandlelightTransport {
 
     fn stop(&mut self) -> Result<(), CanTransportError> {
         CandlelightTransport::stop(self).map_err(CanTransportError::from_candlelight)
+    }
+
+    fn drain_rx(&mut self) {
+        CandlelightTransport::drain_rx(self);
     }
 }
 
@@ -1144,6 +1150,35 @@ mod tests {
         });
         assert_eq!(error.kind, CanTransportErrorKind::Controller);
         assert_eq!(error.raw_usb, Some(raw));
+    }
+
+    #[test]
+    fn transport_default_drain_rx_is_a_non_blocking_noop() {
+        struct NoopTransport;
+        impl CanTransport for NoopTransport {
+            fn start(
+                &mut self,
+                _bitrate: u32,
+                _listen_only: bool,
+                _session_origin: Instant,
+            ) -> Result<(), CanTransportError> {
+                Ok(())
+            }
+            fn receive(
+                &mut self,
+                _timeout: Duration,
+            ) -> Result<Option<CanTransportEvent>, CanTransportError> {
+                Ok(None)
+            }
+            fn transmit(&mut self, _frame: &CanFrame) -> Result<u32, CanTransportError> {
+                Ok(0)
+            }
+            fn stop(&mut self) -> Result<(), CanTransportError> {
+                Ok(())
+            }
+        }
+        let mut transport: Box<dyn CanTransport> = Box::new(NoopTransport);
+        transport.drain_rx();
     }
 
     #[test]

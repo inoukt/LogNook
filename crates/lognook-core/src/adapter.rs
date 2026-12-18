@@ -131,11 +131,46 @@ pub trait HardwareAdapter: Send + 'static {
             )),
         }
     }
+    /// Poll a Mode 0x22 multi-DID group in one request and return one result per spec, aligned
+    /// with the input order. Adapters without batch support fall back to the first candidate.
+    fn execute_oem_multi_did_group(
+        &mut self,
+        specs: &[OemCandidateTrySpec],
+    ) -> Result<Vec<OemCandidateTryResult>, LogNookError> {
+        self.execute_oem_poll_group(specs).map(|result| vec![result])
+    }
     /// Target delay between read cycles; slow adapter responses naturally reduce the actual rate.
     fn sample_interval(&self) -> Duration {
         Duration::from_millis(100)
     }
     fn disconnect(&mut self) {}
+}
+
+pub(crate) fn oem_multi_did_result(
+    spec: &OemCandidateTrySpec,
+    template: &OemCandidateTryResult,
+    responder_header: Option<&str>,
+    payload: &[u8],
+) -> OemCandidateTryResult {
+    let decoded = crate::decode_oem_candidate_payload(spec, responder_header, payload);
+    OemCandidateTryResult {
+        candidate_id: spec.candidate.candidate_id.clone(),
+        exact_adapter_command: template.exact_adapter_command.clone(),
+        adapter: template.adapter.clone(),
+        protocol: template.protocol.clone(),
+        started_at_unix_ms: template.started_at_unix_ms,
+        latency_ms: template.latency_ms,
+        outcome: decoded.outcome,
+        raw_response: template.raw_response.clone(),
+        responder_header: decoded.responder_header,
+        response_payload: decoded.payload,
+        negative_response_code: decoded.negative_response_code,
+        decoded_value: decoded.decoded_value,
+        decode_error: decoded.decode_error,
+        error: decoded.error,
+        evidence_saved: false,
+        evidence_save_error: None,
+    }
 }
 
 pub(crate) fn collect_samples_independently<T>(

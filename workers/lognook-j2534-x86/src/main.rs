@@ -70,6 +70,19 @@ fn run() -> Result<(), String> {
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
+fn mode01_failure_drops_session(kind: &lognook_j2534_protocol::WorkerErrorKind) -> bool {
+    use lognook_j2534_protocol::WorkerErrorKind;
+    matches!(
+        kind,
+        WorkerErrorKind::ProviderOpenFailed
+            | WorkerErrorKind::UnsupportedApi
+            | WorkerErrorKind::ChannelFailed
+            | WorkerErrorKind::PassThruFailed
+            | WorkerErrorKind::IpcFailure
+    )
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86"))]
 fn handle_request(
     request: lognook_j2534_protocol::WorkerRequest,
     session: &mut Option<session::J2534Session>,
@@ -83,7 +96,12 @@ fn handle_request(
         message: error.message,
     };
     if session.as_ref().is_some_and(session::J2534Session::is_medg981)
-        && !matches!(&request, WorkerRequest::ReadMedg981 { .. } | WorkerRequest::Disconnect)
+        && !matches!(
+            &request,
+            WorkerRequest::ReadMedg981 { .. }
+                | WorkerRequest::DrainMedg981 { .. }
+                | WorkerRequest::Disconnect
+        )
     {
         return WorkerResponse::Error {
             kind: WorkerErrorKind::ChannelFailed,
@@ -173,7 +191,7 @@ fn handle_request(
                 Err(error) => failed(error),
             }
         }
-        WorkerRequest::ConnectMedg981 { provider_id } => {
+        WorkerRequest::ConnectMedg981 { provider_id, can5 } => {
             if session.is_some() {
                 return WorkerResponse::Error {
                     kind: WorkerErrorKind::ChannelFailed,
@@ -187,13 +205,16 @@ fn handle_request(
                 let api = DynamicJ2534::load(&provider.dll_path)?;
                 progress("passthru_open");
                 let mut opened = session::J2534Session::open(Box::new(api))?;
-                let identity = opened.connect_medg981_with_progress(progress)?;
-                Ok::<_, J2534Failure>((opened, identity))
+                let (identity, transport) = opened.connect_medg981_with_progress(can5, progress)?;
+                Ok::<_, J2534Failure>((opened, identity, transport))
             })();
             match result {
-                Ok((opened, identity)) => {
+                Ok((opened, identity, transport)) => {
                     *session = Some(opened);
-                    WorkerResponse::Connected { identity }
+                    WorkerResponse::Medg981Connected {
+                        identity,
+                        transport,
+                    }
                 }
                 Err(error) => failed(error),
             }
@@ -207,6 +228,18 @@ fn handle_request(
             };
             match connected.read_medg981(item) {
                 Ok(data) => WorkerResponse::Medg981Data { item, data },
+                Err(error) => failed(error),
+            }
+        }
+        WorkerRequest::DrainMedg981 { timeout_ms } => {
+            let Some(connected) = session.as_mut() else {
+                return WorkerResponse::Error {
+                    kind: WorkerErrorKind::ChannelFailed,
+                    message: "Connect in MEDG9.8.1 mode first".into(),
+                };
+            };
+            match connected.drain_medg981(timeout_ms) {
+                Ok((transport, frames)) => WorkerResponse::Medg981Batch { transport, frames },
                 Err(error) => failed(error),
             }
         }
@@ -237,7 +270,39 @@ fn handle_request(
             match connected.read_mode01(pid) {
                 Ok(responses) => WorkerResponse::Mode01Responses { responses },
                 Err(error) => {
-                    drop(session.take());
+                    if mode01_failure_drops_session(&error.kind) {
+                        drop(session.take());
+                    }
+                    failed(error)
+                }
+            }
+        }
+        WorkerRequest::ReadMode01Batch { groups } => {
+            let Some(connected) = session.as_mut() else {
+                return WorkerResponse::Error {
+                    kind: WorkerErrorKind::ChannelFailed,
+                    message: "Connect a J2534 provider before reading PIDs".into(),
+                };
+            };
+            match connected.read_mode01_batch(&groups) {
+                Ok(groups) => {
+                    if groups.iter().any(|group| {
+                        matches!(
+                            group,
+                            lognook_j2534_protocol::Mode01BatchGroupResponse::Error {
+                                kind,
+                                ..
+                            } if mode01_failure_drops_session(kind)
+                        )
+                    }) {
+                        drop(session.take());
+                    }
+                    WorkerResponse::Mode01BatchResponses { groups }
+                }
+                Err(error) => {
+                    if mode01_failure_drops_session(&error.kind) {
+                        drop(session.take());
+                    }
                     failed(error)
                 }
             }
@@ -322,7 +387,6 @@ fn handle_request(
                     message: "Connect a J2534 provider before an OEM candidate read".into(),
                 };
             };
-            progress("oem_candidate_read");
             match connected.read_oem_candidate(request_id, response_id, request) {
                 Ok(responses) => WorkerResponse::OemCandidateResponses { responses },
                 // One candidate is one request. Preserve the serialized channel for later
@@ -356,7 +420,6 @@ fn handle_request(
                     message: "Connect a J2534 provider before a Subaru catalog read".into(),
                 };
             };
-            progress("subaru_catalog_read");
             match connected.read_oem_candidate(request_id, response_id, request) {
                 Ok(responses) => WorkerResponse::OemCandidateResponses { responses },
                 Err(error) => failed(error),
@@ -544,5 +607,229 @@ mod tests {
             ));
             assert!(session.is_none());
         }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    #[test]
+    fn mode01_transient_errors_keep_the_session_open_and_fatal_errors_drop_it() {
+        use crate::j2534::{J2534Failure, PassThruApi};
+        use crate::session::J2534Session;
+        use lognook_j2534_protocol::{
+            J2534Identity, Mode01Payload, Mode09Response, OemCandidateRequestKind,
+            OemCandidateResponse, StandardDtcResponse, StandardDtcService, WorkerErrorKind,
+            WorkerRequest, WorkerResponse,
+        };
+
+        struct FakeApi {
+            mode01_error: Option<J2534Failure>,
+        }
+
+        impl PassThruApi for FakeApi {
+            fn open_device(&mut self) -> Result<u32, J2534Failure> {
+                Ok(1)
+            }
+            fn read_version(&mut self, _device: u32) -> Result<J2534Identity, J2534Failure> {
+                Ok(J2534Identity {
+                    firmware: "fixture".into(),
+                    dll_version: "1.0".into(),
+                    api_version: "04.04".into(),
+                })
+            }
+            fn connect_iso15765(&mut self, _device: u32) -> Result<u32, J2534Failure> {
+                Ok(2)
+            }
+            fn start_obd_filter(&mut self, _channel: u32) -> Result<(), J2534Failure> {
+                Ok(())
+            }
+            fn read_mode01(
+                &mut self,
+                _channel: u32,
+                _pid: u8,
+                _timeout_ms: u32,
+                _expected_ecu: Option<u16>,
+            ) -> Result<Vec<Mode01Payload>, J2534Failure> {
+                match &self.mode01_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(Vec::new()),
+                }
+            }
+            fn read_mode06(
+                &mut self,
+                _channel: u32,
+                _test_id: u8,
+                _timeout_ms: u32,
+            ) -> Result<Vec<Mode09Response>, J2534Failure> {
+                unreachable!()
+            }
+            fn read_mode09(
+                &mut self,
+                _channel: u32,
+                _pid: u8,
+                _timeout_ms: u32,
+            ) -> Result<Vec<Mode09Response>, J2534Failure> {
+                unreachable!()
+            }
+            fn read_standard_dtc(
+                &mut self,
+                _channel: u32,
+                _service: StandardDtcService,
+                _timeout_ms: u32,
+            ) -> Result<Vec<StandardDtcResponse>, J2534Failure> {
+                unreachable!()
+            }
+            fn read_oem_candidate(
+                &mut self,
+                _channel: u32,
+                _request_id: u16,
+                _response_id: u16,
+                _request: OemCandidateRequestKind,
+                _timeout_ms: u32,
+            ) -> Result<Vec<OemCandidateResponse>, J2534Failure> {
+                unreachable!()
+            }
+            fn disconnect(&mut self, _channel: u32) -> Result<(), J2534Failure> {
+                Ok(())
+            }
+            fn close_device(&mut self, _device: u32) -> Result<(), J2534Failure> {
+                Ok(())
+            }
+        }
+
+        for (kind, keeps_session) in [
+            (WorkerErrorKind::NoResponse, true),
+            (WorkerErrorKind::Timeout, true),
+            (WorkerErrorKind::MalformedResponse, true),
+            (WorkerErrorKind::MultipleResponders, true),
+            (WorkerErrorKind::PassThruFailed, false),
+            (WorkerErrorKind::ChannelFailed, false),
+            (WorkerErrorKind::IpcFailure, false),
+        ] {
+            let api = FakeApi {
+                mode01_error: Some(J2534Failure::new(kind.clone(), "fixture failure")),
+            };
+            let mut connected = J2534Session::open(Box::new(api)).unwrap();
+            connected.connect().unwrap();
+            let mut session = Some(connected);
+            let response = super::handle_request(
+                WorkerRequest::ReadMode01 { pid: 0x0C },
+                &mut session,
+                &mut |_| {},
+            );
+            assert!(matches!(
+                response,
+                WorkerResponse::Error { kind: actual, .. } if actual == kind
+            ));
+            assert_eq!(session.is_some(), keeps_session, "kind {kind:?}");
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    #[test]
+    fn mode01_batch_emits_no_pid_read_progress_flush() {
+        use crate::j2534::{J2534Failure, PassThruApi};
+        use crate::session::J2534Session;
+        use lognook_j2534_protocol::{
+            J2534Identity, Mode01BatchGroupResponse, Mode01Payload, Mode09Response,
+            OemCandidateRequestKind, OemCandidateResponse, StandardDtcResponse,
+            StandardDtcService, WorkerRequest, WorkerResponse,
+        };
+
+        struct FakeApi;
+
+        impl PassThruApi for FakeApi {
+            fn open_device(&mut self) -> Result<u32, J2534Failure> {
+                Ok(1)
+            }
+            fn read_version(&mut self, _device: u32) -> Result<J2534Identity, J2534Failure> {
+                Ok(J2534Identity {
+                    firmware: "fixture".into(),
+                    dll_version: "1.0".into(),
+                    api_version: "04.04".into(),
+                })
+            }
+            fn connect_iso15765(&mut self, _device: u32) -> Result<u32, J2534Failure> {
+                Ok(2)
+            }
+            fn start_obd_filter(&mut self, _channel: u32) -> Result<(), J2534Failure> {
+                Ok(())
+            }
+            fn read_mode01(
+                &mut self,
+                _channel: u32,
+                pid: u8,
+                _timeout_ms: u32,
+                _expected_ecu: Option<u16>,
+            ) -> Result<Vec<Mode01Payload>, J2534Failure> {
+                Ok(vec![Mode01Payload {
+                    ecu_id: "7E8".into(),
+                    bytes: vec![0x41, pid, 0x1A, 0xF8],
+                    latency_us: 1,
+                }])
+            }
+            fn read_mode06(
+                &mut self,
+                _channel: u32,
+                _test_id: u8,
+                _timeout_ms: u32,
+            ) -> Result<Vec<Mode09Response>, J2534Failure> {
+                unreachable!()
+            }
+            fn read_mode09(
+                &mut self,
+                _channel: u32,
+                _pid: u8,
+                _timeout_ms: u32,
+            ) -> Result<Vec<Mode09Response>, J2534Failure> {
+                unreachable!()
+            }
+            fn read_standard_dtc(
+                &mut self,
+                _channel: u32,
+                _service: StandardDtcService,
+                _timeout_ms: u32,
+            ) -> Result<Vec<StandardDtcResponse>, J2534Failure> {
+                unreachable!()
+            }
+            fn read_oem_candidate(
+                &mut self,
+                _channel: u32,
+                _request_id: u16,
+                _response_id: u16,
+                _request: OemCandidateRequestKind,
+                _timeout_ms: u32,
+            ) -> Result<Vec<OemCandidateResponse>, J2534Failure> {
+                unreachable!()
+            }
+            fn disconnect(&mut self, _channel: u32) -> Result<(), J2534Failure> {
+                Ok(())
+            }
+            fn close_device(&mut self, _device: u32) -> Result<(), J2534Failure> {
+                Ok(())
+            }
+        }
+
+        let mut connected = J2534Session::open(Box::new(FakeApi)).unwrap();
+        connected.connect().unwrap();
+        let mut session = Some(connected);
+        let mut stages = Vec::new();
+        let response = super::handle_request(
+            WorkerRequest::ReadMode01Batch {
+                groups: vec![vec![0x0C], vec![0x0D]],
+            },
+            &mut session,
+            &mut |stage| stages.push(stage.to_owned()),
+        );
+        assert!(stages.is_empty(), "batch hot path emitted: {stages:?}");
+        assert!(session.is_some());
+        assert!(matches!(
+            response,
+            WorkerResponse::Mode01BatchResponses { groups }
+                if groups.len() == 2
+                    && groups.iter().all(|group| matches!(
+                        group,
+                        Mode01BatchGroupResponse::Payloads { responses }
+                            if responses.len() == 1
+                    ))
+        ));
     }
 }

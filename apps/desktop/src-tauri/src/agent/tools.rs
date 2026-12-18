@@ -2052,6 +2052,7 @@ fn list_adapters(app: &AppHandle) -> (Vec<AgentAdapterInfo>, Vec<String>) {
                 label: format!("OpenPort 2 MEDG9.8.1 tuning · {}", provider.name),
                 choice: AgentAdapterChoice::OpenPort2Medg981 {
                     provider_id: provider.id,
+                    can5: false,
                 },
             }));
         }
@@ -2451,7 +2452,16 @@ fn connect_adapter_with_selection(
             return Err("Choose MEDG9.8.1 tuning signal IDs for this connection".into());
         }
         let graphs = if graph_signal_ids.is_empty() {
-            log_signal_ids.clone()
+            let core: Vec<String> = lognook_core::MEDG_CORE_SIGNAL_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .filter(|id| log_signal_ids.contains(id))
+                .collect();
+            if core.is_empty() {
+                log_signal_ids.clone()
+            } else {
+                core
+            }
         } else {
             graph_signal_ids
         };
@@ -2543,10 +2553,13 @@ fn connect_adapter_in_engine(
                 ))
                 .map_err(|error| error.to_string());
         }
-        AgentAdapterChoice::OpenPort2Medg981 { provider_id } => Box::new(OpenPort2Adapter::new_medg981(
-            crate::commands::worker_path()?,
-            provider_id,
-        )),
+        AgentAdapterChoice::OpenPort2Medg981 { provider_id, can5 } => {
+            Box::new(OpenPort2Adapter::new_medg981_with_can5(
+                crate::commands::worker_path()?,
+                provider_id,
+                can5,
+            ))
+        }
         AgentAdapterChoice::Candlelight { .. } => {
             return Err("Use the explicit CAN adapter connection option for Candlelight".into());
         }
@@ -2573,7 +2586,7 @@ fn adapter_id(choice: &AgentAdapterChoice) -> String {
         AgentAdapterChoice::A30 { address } => format!("a30:{address}"),
         AgentAdapterChoice::OpenPort2 { provider_id }
         | AgentAdapterChoice::OpenPort2SubaruSsm { provider_id } => provider_id.clone(),
-        AgentAdapterChoice::OpenPort2Medg981 { provider_id } => format!("openport2:medg981:{provider_id}"),
+        AgentAdapterChoice::OpenPort2Medg981 { provider_id, .. } => format!("openport2:medg981:{provider_id}"),
         AgentAdapterChoice::Candlelight { id, .. } => format!("candlelight:{id}"),
         AgentAdapterChoice::CandlelightObd { id, .. } => format!("candlelight-obd:{id}"),
     }

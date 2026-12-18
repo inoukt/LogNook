@@ -91,7 +91,9 @@ pub async fn connect_openport2_ssm(
 pub async fn connect_openport2_medg981(
     state: State<'_, AppState>,
     provider_id: String,
+    can5: Option<bool>,
 ) -> Result<ConnectionCapabilities, String> {
+    let enable_can5 = can5.unwrap_or(false);
     connect_with_diagnostics(
         &state,
         format!("openport2:medg981:{provider_id}"),
@@ -99,7 +101,11 @@ pub async fn connect_openport2_medg981(
         |engine, ids| {
             engine
                 .connect_adapter(
-                    Box::new(OpenPort2Adapter::new_medg981(worker_path()?, provider_id)),
+                    Box::new(OpenPort2Adapter::new_medg981_with_can5(
+                        worker_path()?,
+                        provider_id,
+                        enable_can5,
+                    )),
                     ids,
                 )
                 .map_err(|error| error.to_string())

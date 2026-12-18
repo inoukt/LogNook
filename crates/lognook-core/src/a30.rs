@@ -6,9 +6,12 @@ use crate::{
     BluetoothByteStream, ConnectionCapabilities, DeviceDescriptor, HardwareAdapter,
     OemCandidateOutcome, OemCandidateTryResult, OemCandidateTrySpec, Sample, SampleOrigin,
     SampleQuality, SignalDefinition,
-    adapter::collect_samples_independently,
-    build_oem_candidate_command, connect_bluetooth_spp, decode_oem_candidate_response,
-    obdlink_sx_protocol::{decode_signal, parse_supported_pid_payload},
+    build_oem_candidate_command, connect_bluetooth_spp, decode_oem_candidate_payload,
+    decode_oem_candidate_response,
+    obdlink_sx_protocol::{
+        Mode01Response, decode_signal, mode01_pid_data_width, parse_supported_pid_payload,
+    },
+    simulator::standard_obd_signals_ref,
     standard_obd_signals,
 };
 use crate::{
@@ -37,6 +40,12 @@ pub struct A30CanReply {
     pub response_header: String,
     pub payload: Vec<u8>,
     pub truncated: bool,
+}
+
+#[derive(Clone)]
+enum A30PidOutcome {
+    Response(Mode01Response),
+    Failed { message: String, transient: bool },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -237,6 +246,7 @@ pub struct A30Session {
     communication_sink: Option<CommunicationSink>,
     trace_adapter_id: Option<String>,
     last_exchange_started: Option<Instant>,
+    multi_pid_supported: Option<bool>,
 }
 
 impl A30Session {
@@ -278,6 +288,7 @@ impl A30Session {
             communication_sink,
             trace_adapter_id: adapter_id.clone(),
             last_exchange_started: None,
+            multi_pid_supported: None,
         };
 
         diagnostic_stage(
@@ -434,6 +445,58 @@ impl A30Session {
             pid,
         )
         .map_err(|error| LogNookError::signal(error.to_string()))
+    }
+
+    fn read_mode01_multi_pid_for_ecu(
+        &mut self,
+        pids: &[u8],
+        expected_response_header: Option<&str>,
+    ) -> Result<Option<Vec<(u8, Mode01Response)>>, LogNookError> {
+        if !(2..=6).contains(&pids.len()) {
+            return Ok(None);
+        }
+        let object = expected_response_header
+            .and_then(|header| u16::from_str_radix(header, 16).ok())
+            .filter(|header| (0x7E8..=0x7EF).contains(header))
+            .map(|header| (header - 8) as u8)
+            .unwrap_or(0xDF);
+        let mut payload = vec![0x01];
+        payload.extend_from_slice(pids);
+        let (sequence, frames) = self.request_record_frames(
+            object,
+            0x02,
+            &payload,
+            0x01,
+            self.timing.read_wait,
+            expected_response_header,
+        )?;
+        let Ok(replies) = frames
+            .iter()
+            .filter(|frame| frame.sequence == sequence)
+            .map(decode_can_replies)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return Ok(None);
+        };
+        let replies = replies
+            .into_iter()
+            .flatten()
+            .filter(|reply| {
+                expected_response_header
+                    .is_none_or(|header| reply.response_header.eq_ignore_ascii_case(header))
+            })
+            .collect::<Vec<_>>();
+        if replies.len() != 1 || replies[0].truncated {
+            return Ok(None);
+        }
+        let ecu_id = expected_response_header
+            .map(str::to_owned)
+            .unwrap_or_else(|| replies[0].response_header.clone());
+        Ok(parse_a30_multi_pid_payload(
+            &ecu_id,
+            &replies[0].payload,
+            pids,
+        ))
     }
 
     fn send(&mut self, command: u16, data: &[u8]) -> Result<u16, LogNookError> {
@@ -857,6 +920,10 @@ impl HardwareAdapter for A30Adapter {
         result
     }
 
+    fn sample_interval(&self) -> Duration {
+        Duration::ZERO
+    }
+
     fn read_samples(&mut self, signals: &[SignalDefinition]) -> Result<Vec<Sample>, LogNookError> {
         let session = self
             .session
@@ -865,7 +932,7 @@ impl HardwareAdapter for A30Adapter {
         let started = self
             .started
             .ok_or_else(|| LogNookError::new("A30 adapter is not connected"))?;
-        let catalog = standard_obd_signals();
+        let catalog = standard_obd_signals_ref();
         for signal in signals {
             if !catalog.contains(signal) || !self.supported_pids.contains(&signal.pid) {
                 return Err(LogNookError::new(format!(
@@ -875,48 +942,138 @@ impl HardwareAdapter for A30Adapter {
             }
         }
 
+        let mut unique_pids = Vec::new();
+        for signal in signals {
+            if !unique_pids.contains(&signal.pid) {
+                unique_pids.push(signal.pid);
+            }
+        }
+        let mut outcomes: Vec<(u8, A30PidOutcome)> = Vec::new();
+        let mut first_group_from_probe: Option<Vec<(u8, Mode01Response)>> = None;
+        let mut use_multi = session.multi_pid_supported == Some(true);
+        if unique_pids.len() >= 2 && session.multi_pid_supported.is_none() {
+            let probe_pids = &unique_pids[..unique_pids.len().min(6)];
+            match session.read_mode01_multi_pid_for_ecu(probe_pids, self.ecu_id.as_deref())? {
+                Some(results) => {
+                    session.multi_pid_supported = Some(true);
+                    first_group_from_probe = Some(results);
+                    use_multi = true;
+                }
+                None => {
+                    session.multi_pid_supported = Some(false);
+                    use_multi = false;
+                }
+            }
+        }
+        for (group_index, group) in unique_pids.chunks(6).enumerate() {
+            if use_multi && group.len() >= 2 {
+                let results = if group_index == 0 {
+                    first_group_from_probe.take()
+                } else {
+                    None
+                };
+                let results = match results {
+                    Some(results) => Some(results),
+                    None => match session
+                        .read_mode01_multi_pid_for_ecu(group, self.ecu_id.as_deref())?
+                    {
+                        Some(results) => Some(results),
+                        None => {
+                            session.multi_pid_supported = Some(false);
+                            use_multi = false;
+                            None
+                        }
+                    },
+                };
+                if let Some(results) = results {
+                    for (pid, response) in results {
+                        outcomes.push((pid, A30PidOutcome::Response(response)));
+                    }
+                    continue;
+                }
+            }
+            for &pid in group {
+                match session.read_mode01_pid_for_ecu(pid, self.ecu_id.as_deref()) {
+                    Ok(response) => outcomes.push((pid, A30PidOutcome::Response(response))),
+                    Err(error) if error.is_signal() => outcomes.push((
+                        pid,
+                        A30PidOutcome::Failed {
+                            message: error.to_string(),
+                            transient: error.is_transient(),
+                        },
+                    )),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
         let sink = self.diagnostic_sink.clone();
         let id = a30_device(&self.address)
             .ok()
             .map(|device| device.stable_id);
-        collect_samples_independently(signals, |signal| {
-            diagnostic_stage(
+        let address = self.address.clone();
+        let ecu_id = self.ecu_id.clone();
+        let mut samples = Vec::new();
+        for signal in signals {
+            let outcome = outcomes
+                .iter()
+                .find(|(pid, _)| *pid == signal.pid)
+                .map(|(_, outcome)| outcome.clone())
+                .ok_or_else(|| {
+                    LogNookError::new(format!(
+                        "A30 did not return Mode 01 PID {:02X}",
+                        signal.pid
+                    ))
+                })?;
+            let result = diagnostic_stage(
                 &sink,
                 id.clone(),
                 "acquisition",
                 "pid_read",
                 vec![signal.id.clone()],
-                || {
-                    let response =
-                        session.read_mode01_pid_for_ecu(signal.pid, self.ecu_id.as_deref())?;
-                    if response.ecu_id.as_deref().is_some_and(|id| {
-                        self.ecu_id
-                            .as_deref()
-                            .is_some_and(|connected| connected != id)
-                    }) {
-                        return Err(LogNookError::new(
-                            "ECU identity changed during the A30 session",
-                        ));
+                || match outcome {
+                    A30PidOutcome::Failed { message, transient } => Err(if transient {
+                        LogNookError::transient_signal(message)
+                    } else {
+                        LogNookError::signal(message)
+                    }),
+                    A30PidOutcome::Response(response) => {
+                        if response.ecu_id.as_deref().is_some_and(|id| {
+                            ecu_id
+                                .as_deref()
+                                .is_some_and(|connected| connected != id)
+                        }) {
+                            return Err(LogNookError::new(
+                                "ECU identity changed during the A30 session",
+                            ));
+                        }
+                        let elapsed_ns =
+                            started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                        Ok(vec![Sample {
+                            elapsed_ns,
+                            wall_time_unix_ns: now_unix_ns(),
+                            source_id: format!(
+                                "xtool-a30:{}",
+                                canonical_bluetooth_address(&address)?
+                            ),
+                            ecu_id: response.ecu_id.clone().or_else(|| ecu_id.clone()),
+                            signal_id: signal.id.clone(),
+                            value: decode_signal(signal, &response).map_err(LogNookError::signal)?,
+                            unit: signal.unit.clone(),
+                            quality: SampleQuality::Valid,
+                            origin: SampleOrigin::Live,
+                            raw_bytes: Some(response.raw_bytes),
+                        }])
                     }
-                    let elapsed_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-                    Ok(vec![Sample {
-                        elapsed_ns,
-                        wall_time_unix_ns: now_unix_ns(),
-                        source_id: format!(
-                            "xtool-a30:{}",
-                            canonical_bluetooth_address(&self.address)?
-                        ),
-                        ecu_id: response.ecu_id.clone().or_else(|| self.ecu_id.clone()),
-                        signal_id: signal.id.clone(),
-                        value: decode_signal(signal, &response).map_err(LogNookError::signal)?,
-                        unit: signal.unit.clone(),
-                        quality: SampleQuality::Valid,
-                        origin: SampleOrigin::Live,
-                        raw_bytes: Some(response.raw_bytes),
-                    }])
                 },
-            )
-        })
+            );
+            match result {
+                Ok(mut group_samples) => samples.append(&mut group_samples),
+                Err(error) if error.is_signal() => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(samples)
     }
 
     fn disconnect(&mut self) {
@@ -993,12 +1150,36 @@ fn read_a30_oem_candidate(
             .eq_ignore_ascii_case(&spec.candidate.response_header)
             && reply.truncated
     });
-    let transcript = replies
+    let matching = replies
         .iter()
-        .filter(|reply| !reply.truncated)
-        .flat_map(isotp_transcript)
-        .collect::<String>();
-    let mut decoded = decode_oem_candidate_response(spec, &transcript);
+        .filter(|reply| {
+            !reply.truncated
+                && reply
+                    .response_header
+                    .eq_ignore_ascii_case(&spec.candidate.response_header)
+        })
+        .collect::<Vec<_>>();
+    let mut decoded = if replies.is_empty() {
+        decode_oem_candidate_response(spec, "")
+    } else if matching.is_empty() {
+        decode_oem_candidate_payload(spec, None, &[])
+    } else if matching.len() > 1 {
+        crate::OemCandidateResponse {
+            outcome: OemCandidateOutcome::MalformedResponse,
+            responder_header: Some(spec.candidate.response_header.clone()),
+            payload: Vec::new(),
+            negative_response_code: None,
+            decoded_value: None,
+            decode_error: None,
+            error: Some("Multiple responses arrived from the expected ECU".into()),
+        }
+    } else {
+        decode_oem_candidate_payload(
+            spec,
+            Some(&matching[0].response_header),
+            &matching[0].payload,
+        )
+    };
     if let Some(reply) = truncated_reply {
         decoded.outcome = OemCandidateOutcome::MalformedResponse;
         decoded.responder_header = Some(reply.response_header.clone());
@@ -1511,37 +1692,6 @@ fn candidate_request(spec: &OemCandidateTrySpec) -> Result<(u8, u8, Vec<u8>), Lo
     Ok((request_header as u8, slot, payload))
 }
 
-fn isotp_transcript(reply: &A30CanReply) -> Vec<String> {
-    let payload = &reply.payload;
-    if payload.is_empty() {
-        return Vec::new();
-    }
-    let mut frames = Vec::new();
-    if payload.len() <= 7 {
-        let mut frame = vec![payload.len() as u8];
-        frame.extend_from_slice(payload);
-        frames.push(format!("{} {}\r", reply.response_header, hex_bytes(&frame)));
-        return frames;
-    }
-    let first_len = payload.len().min(6);
-    let mut first = vec![
-        0x10 | ((payload.len() >> 8) as u8 & 0x0F),
-        payload.len() as u8,
-    ];
-    first.extend_from_slice(&payload[..first_len]);
-    frames.push(format!("{} {}\r", reply.response_header, hex_bytes(&first)));
-    for (sequence, chunk) in payload[first_len..].chunks(7).enumerate() {
-        let mut consecutive = vec![0x20 | (((sequence + 1) as u8) & 0x0F)];
-        consecutive.extend_from_slice(chunk);
-        frames.push(format!(
-            "{} {}\r",
-            reply.response_header,
-            hex_bytes(&consecutive)
-        ));
-    }
-    frames
-}
-
 fn encode_dongle_frame(frame: &A30Frame) -> Vec<u8> {
     let mut encoded = vec![0xAA, 0x55];
     encoded.extend_from_slice(&frame.sequence.to_be_bytes());
@@ -1811,6 +1961,51 @@ fn response_header(object: u8) -> String {
     format!("7{object:02X}")
 }
 
+fn parse_a30_multi_pid_payload(
+    ecu_id: &str,
+    payload: &[u8],
+    requested_pids: &[u8],
+) -> Option<Vec<(u8, Mode01Response)>> {
+    if payload.first() != Some(&0x41) {
+        return None;
+    }
+    let mut offset = 1;
+    let mut responses: Vec<(u8, Mode01Response)> = Vec::new();
+    while offset < payload.len() {
+        let pid = *payload.get(offset)?;
+        let width = mode01_pid_data_width(pid)?;
+        let data_start = offset + 1;
+        let data_end = data_start.checked_add(width)?;
+        if data_end > payload.len() {
+            return None;
+        }
+        if requested_pids.contains(&pid)
+            && !responses.iter().any(|(existing, _)| *existing == pid)
+        {
+            let data = payload[data_start..data_end].to_vec();
+            let mut raw_bytes = vec![0x41, pid];
+            raw_bytes.extend_from_slice(&data);
+            responses.push((
+                pid,
+                Mode01Response {
+                    ecu_id: Some(ecu_id.to_owned()),
+                    raw_bytes,
+                    data,
+                },
+            ));
+        }
+        offset = data_end;
+    }
+    if requested_pids
+        .iter()
+        .all(|pid| responses.iter().any(|(existing, _)| existing == pid))
+    {
+        Some(responses)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1820,6 +2015,14 @@ mod tests {
     };
     use crate::HardwareAdapter;
     use crate::{OemCandidate, OemCandidateTrySpec};
+
+    #[test]
+    fn a30_uses_self_paced_sample_interval() {
+        assert_eq!(
+            A30Adapter::new("AA:BB:CC:DD:EE:FF").sample_interval(),
+            Duration::ZERO
+        );
+    }
     use std::{
         collections::VecDeque,
         io::{self, Read, Write},
@@ -1837,6 +2040,8 @@ mod tests {
         empty_reads: Arc<AtomicUsize>,
         response_sequence_offset: u16,
         multiple_ecu_rpm: bool,
+        multi_pid_supported: bool,
+        reject_multi_pid: bool,
         announce: bool,
     }
 
@@ -1973,6 +2178,8 @@ mod tests {
                     empty_reads: Arc::new(AtomicUsize::new(0)),
                     response_sequence_offset: 0,
                     multiple_ecu_rpm: false,
+                    multi_pid_supported: false,
+                    reject_multi_pid: false,
                     announce: true,
                 },
                 requests,
@@ -1982,6 +2189,18 @@ mod tests {
         fn with_multiple_ecu_rpm() -> (Self, Arc<Mutex<Vec<(u16, Vec<u8>)>>>) {
             let (mut dongle, requests) = Self::new();
             dongle.multiple_ecu_rpm = true;
+            (dongle, requests)
+        }
+
+        fn with_multi_pid() -> (Self, Arc<Mutex<Vec<(u16, Vec<u8>)>>>) {
+            let (mut dongle, requests) = Self::new();
+            dongle.multi_pid_supported = true;
+            (dongle, requests)
+        }
+
+        fn with_rejected_multi_pid() -> (Self, Arc<Mutex<Vec<(u16, Vec<u8>)>>>) {
+            let (mut dongle, requests) = Self::new();
+            dongle.reject_multi_pid = true;
             (dongle, requests)
         }
 
@@ -2062,6 +2281,33 @@ mod tests {
                     (0xFFEC, _) if request.data.get(11) == Some(&0x22) => {
                         (0xFFF1, notify_data(&[0x62, 0x12, 0x34, 0x64]))
                     }
+                    (0xFFEC, _)
+                        if request.data.get(9) == Some(&0xE0)
+                            && request.data.get(11) == Some(&0x01)
+                            && request.data.get(13).is_some_and(|pid| *pid != 0)
+                            && (self.multi_pid_supported || self.reject_multi_pid) =>
+                    {
+                        if self.reject_multi_pid {
+                            (0xFFF1, notify_data(&[0x7F, 0x01, 0x12]))
+                        } else {
+                            let mut payload = vec![0x41];
+                            for pid in request
+                                .data
+                                .iter()
+                                .skip(12)
+                                .take(6)
+                                .copied()
+                                .take_while(|pid| *pid != 0)
+                            {
+                                match pid {
+                                    0x0C => payload.extend_from_slice(&[0x0C, 0x1A, 0xF8]),
+                                    0x05 => payload.extend_from_slice(&[0x05, 0x5A]),
+                                    _ => {}
+                                }
+                            }
+                            (0xFFF1, notify_data(&payload))
+                        }
+                    }
                     (0xFFEC, _) if self.multiple_ecu_rpm && request.data.get(12) == Some(&0x0C) => {
                         (
                             0xFFF1,
@@ -2075,6 +2321,9 @@ mod tests {
                             0x20 => vec![0x41, 0x20, 0x80, 0x00, 0x00, 0x01],
                             0x40 => vec![0x41, 0x40, 0x00, 0x00, 0x00, 0x00],
                             0x0C => vec![0x41, 0x0C, 0x1A, 0xF8],
+                            0x05 if self.multi_pid_supported || self.reject_multi_pid => {
+                                vec![0x41, 0x05, 0x5A]
+                            }
                             _ => vec![0x7F, 0x01, 0x12],
                         };
                         let mut notify = vec![1, 0, 0x0B, 8, 7, 0xE8, payload.len() as u8];
@@ -2609,6 +2858,154 @@ mod tests {
         assert_eq!(*command, 0xFFEC);
         assert_eq!(&record[9..13], &[0xE0, 0x02, 0x21, 0x01]);
         assert_eq!(record[18], 0xFF);
+    }
+
+    #[test]
+    fn a30_direct_binary_oem_decode_matches_payload_decoder_and_raw_evidence() {
+        let timing = A30Timing {
+            handshake_wait: Duration::ZERO,
+            retry_wait: Duration::ZERO,
+            status_wait: Duration::ZERO,
+            poll_wait: Duration::ZERO,
+            config_wait: Duration::ZERO,
+            read_wait: Duration::ZERO,
+        };
+        let (dongle, _) = ScriptedDongle::new();
+        let session = A30Session::open_with_timing(Box::new(dongle), timing).unwrap();
+        let spec = source_mode22_candidate();
+
+        let result =
+            run_a30_oem_candidate(session, "AA:BB:CC:DD:EE:FF", &spec).unwrap();
+        let expected = crate::decode_oem_candidate_payload(
+            &spec,
+            result.responder_header.as_deref(),
+            &result.response_payload,
+        );
+
+        assert_eq!(result.outcome, OemCandidateOutcome::Positive);
+        assert_eq!(result.outcome, expected.outcome);
+        assert_eq!(result.responder_header, expected.responder_header);
+        assert_eq!(result.response_payload, expected.payload);
+        assert_eq!(result.negative_response_code, expected.negative_response_code);
+        assert_eq!(result.decoded_value, expected.decoded_value);
+        assert_eq!(result.decode_error, expected.decode_error);
+        assert_eq!(result.error, expected.error);
+        assert_eq!(result.decoded_value.unwrap().value, Some(100.0));
+        assert!(result.raw_response.starts_with("AA 55"));
+        assert!(result.raw_response.contains("62 12 34 64"));
+    }
+
+    #[test]
+    fn a30_shared_pid_signals_issue_only_one_rfcomm_request() {
+        let timing = A30Timing {
+            handshake_wait: Duration::ZERO,
+            retry_wait: Duration::ZERO,
+            status_wait: Duration::ZERO,
+            poll_wait: Duration::ZERO,
+            config_wait: Duration::ZERO,
+            read_wait: Duration::ZERO,
+        };
+        let (dongle, requests) = ScriptedDongle::new();
+        let mut adapter =
+            A30Adapter::with_stream_for_test("AA:BB:CC:DD:EE:FF", Box::new(dongle), timing);
+        let capabilities = adapter.connect().unwrap();
+        let rpm = capabilities
+            .supported_signals
+            .into_iter()
+            .find(|signal| signal.pid == 0x0C)
+            .unwrap();
+        requests.lock().unwrap().clear();
+
+        let samples = adapter
+            .read_samples(&[rpm.clone(), rpm])
+            .unwrap();
+
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|sample| sample.value == 1726.0));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a30_multi_pid_probe_returns_all_pids_in_one_request() {
+        let timing = A30Timing {
+            handshake_wait: Duration::ZERO,
+            retry_wait: Duration::ZERO,
+            status_wait: Duration::ZERO,
+            poll_wait: Duration::ZERO,
+            config_wait: Duration::ZERO,
+            read_wait: Duration::ZERO,
+        };
+        let (dongle, requests) = ScriptedDongle::with_multi_pid();
+        let mut adapter =
+            A30Adapter::with_stream_for_test("AA:BB:CC:DD:EE:FF", Box::new(dongle), timing);
+        let capabilities = adapter.connect().unwrap();
+        let signals: Vec<_> = capabilities
+            .supported_signals
+            .into_iter()
+            .filter(|signal| [0x0C, 0x05].contains(&signal.pid))
+            .collect();
+        assert_eq!(signals.len(), 2);
+        requests.lock().unwrap().clear();
+
+        let samples = adapter.read_samples(&signals).unwrap();
+
+        assert_eq!(samples.len(), 2);
+        let rpm = samples.iter().find(|s| s.signal_id == "engine_rpm").unwrap();
+        assert_eq!(rpm.value, 1726.0);
+        let coolant = samples
+            .iter()
+            .find(|s| s.signal_id == "coolant_temp")
+            .unwrap();
+        assert_eq!(coolant.value, 50.0);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, 0xFFEC);
+        assert_eq!(
+            &requests[0].1[9..14],
+            &[0xE0, 0x02, 0x01, 0x0C, 0x05]
+        );
+    }
+
+    #[test]
+    fn a30_multi_pid_probe_falls_back_to_functional_single_pid() {
+        let timing = A30Timing {
+            handshake_wait: Duration::ZERO,
+            retry_wait: Duration::ZERO,
+            status_wait: Duration::ZERO,
+            poll_wait: Duration::ZERO,
+            config_wait: Duration::ZERO,
+            read_wait: Duration::ZERO,
+        };
+        let (dongle, requests) = ScriptedDongle::with_rejected_multi_pid();
+        let mut adapter =
+            A30Adapter::with_stream_for_test("AA:BB:CC:DD:EE:FF", Box::new(dongle), timing);
+        let capabilities = adapter.connect().unwrap();
+        let signals: Vec<_> = capabilities
+            .supported_signals
+            .into_iter()
+            .filter(|signal| [0x0C, 0x05].contains(&signal.pid))
+            .collect();
+        assert_eq!(signals.len(), 2);
+        requests.lock().unwrap().clear();
+
+        let samples = adapter.read_samples(&signals).unwrap();
+
+        assert_eq!(samples.len(), 2);
+        let rpm = samples.iter().find(|s| s.signal_id == "engine_rpm").unwrap();
+        assert_eq!(rpm.value, 1726.0);
+        let coolant = samples
+            .iter()
+            .find(|s| s.signal_id == "coolant_temp")
+            .unwrap();
+        assert_eq!(coolant.value, 50.0);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            &requests[0].1[9..14],
+            &[0xE0, 0x02, 0x01, 0x0C, 0x05]
+        );
+        assert_eq!(&requests[1].1[9..13], &[0xDF, 0x02, 0x01, 0x0C]);
+        assert_eq!(&requests[2].1[9..13], &[0xDF, 0x02, 0x01, 0x05]);
     }
 
     #[test]

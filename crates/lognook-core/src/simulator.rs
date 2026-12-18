@@ -6,6 +6,7 @@ use crate::{
     },
 };
 mod oem;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
@@ -13,7 +14,16 @@ pub struct SimulatedObdAdapter {
     started: Option<Instant>,
 }
 
+pub(crate) fn standard_obd_signals_ref() -> &'static [SignalDefinition] {
+    static SIGNALS: OnceLock<Vec<SignalDefinition>> = OnceLock::new();
+    SIGNALS.get_or_init(build_standard_obd_signals).as_slice()
+}
+
 pub fn standard_obd_signals() -> Vec<SignalDefinition> {
+    standard_obd_signals_ref().to_vec()
+}
+
+fn build_standard_obd_signals() -> Vec<SignalDefinition> {
     [
         (
             "engine_rpm",
@@ -526,7 +536,7 @@ fn value_at(signal: &SignalDefinition, seconds: f64) -> Option<f64> {
         "fuel_system_status" => Some(0x0101 as f64),
         "o2_sensors_present_1_2" => Some(0x28 as f64),
         "obd_standard_supported" => Some(0x01 as f64),
-        _ if standard_obd_signals().contains(signal) => {
+        _ if standard_obd_signals_ref().contains(signal) => {
             let fraction = 0.35 + 0.1 * (seconds * 0.3 + signal.pid as f64).sin();
             Some(signal.min + (signal.max - signal.min) * fraction)
         }

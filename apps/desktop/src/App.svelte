@@ -101,6 +101,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
   let openPortProviderDiagnostics: string[] = [];
   let selectedOpenPortProvider = "";
   let openPortMode: OpenPortMode = "obd_can";
+  let openPortMedgCan5 = false;
   let openPortIdentity: DeviceDescriptor | undefined;
   let canObdAdapters: CanDeviceCandidate[] = [];
   let selectedCanObdDeviceId = "";
@@ -114,7 +115,27 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
     medg_map_boost_psi: "Measured manifold boost",
     medg_global_knock_correction: "Global knock correction",
     medg_cylinder_1_ignition: "Cylinder 1 delivered ignition",
+    medg_rpm: "Engine RPM",
+    medg_vss_mph: "Vehicle speed",
+    medg_pedal: "Accelerator pedal",
+    medg_wgdc: "Wastegate duty cycle",
+    medg_lambda_act: "Actual wideband lambda",
+    medg_lambda_wot: "Commanded WOT lambda",
+    medg_rail_act_psi: "Actual DI rail pressure",
+    medg_rail_des_psi: "Desired DI rail pressure",
+    medg_vct_des_deg: "Desired intake VCT",
+    medg_ect_f: "Coolant temperature (ECT)",
+    medg_act_f: "Manifold air charge temp (ACT)",
+    medg_tip_des_boost_psi: "Desired TIP boost",
+    medg_tr_reason: "Torque reduction reason",
+    medg_cyl_cut: "Active cylinder fuel cut",
+    medg_gear_pn: "Gear status (P/N vs Gear)",
   };
+  const medgDefaultGraphIds = [
+    "medg_map_boost_psi",
+    "medg_global_knock_correction",
+    "medg_cylinder_1_ignition",
+  ];
   let preMedgSelection: { log: string[]; graph: string[] } | null = null;
   let selectedAdapter: AdapterKind = "simulator";
   let activeAdapterDescriptor: DeviceDescriptor | null = null;
@@ -1048,6 +1069,7 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
       if (openPortMode === "medg981") {
         const capabilities = await invoke<ConnectionCapabilities>("connect_openport2_medg981", {
           providerId: selectedOpenPortProvider,
+          can5: openPortMedgCan5,
         });
         setMedgConnection(capabilities);
         return;
@@ -1170,8 +1192,9 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
     activeConnectionCapabilities = capabilities;
     preMedgSelection ??= { log: logSignalIds, graph: liveGraphSignalIds ?? graphSignalIds };
     logSignalIds = capabilities.supported_signals.map(({ id }) => id);
-    graphSignalIds = [...logSignalIds];
-    if (session) liveGraphSignalIds = [...logSignalIds];
+    const defaultGraphs = medgDefaultGraphIds.filter((id) => logSignalIds.includes(id));
+    graphSignalIds = defaultGraphs.length > 0 ? defaultGraphs : [...logSignalIds];
+    if (session) liveGraphSignalIds = [...graphSignalIds];
   }
 
   function connectSelectedAdapter() {
@@ -2509,6 +2532,12 @@ import type { SubaruCatalogRow } from "./subaruCatalog";
                 <option value="subaru_ssm">Subaru SSM K-Line</option>
                 <option value="medg981">MEDG9.8.1 tuning</option>
               </select>
+              {#if openPortMode === "medg981"}
+                <label class="adapter-number" title="Opt-in 50 Hz CAN5 broadcast (LiveBase v2 RAM control word at 0x0080BE70; unchecked uses read-only 0x2C+0x2A)">
+                  <input type="checkbox" bind:checked={openPortMedgCan5} aria-label="Enable MEDG9.8.1 CAN5 50 Hz stream" disabled={busy || recording || replaying || researchRunView.running} />
+                  CAN5 50Hz
+                </label>
+              {/if}
               <button class="button secondary adapter-refresh" onclick={refreshOpenPortProviders} disabled={busy || recording || replaying || researchRunView.running} title="Refresh registered 32-bit J2534 providers" aria-label="Refresh OpenPort providers">↻</button>
             {:else if selectedAdapter === "elm327" || selectedAdapter === "a30"}
               <select class="text-input bluetooth-select" bind:value={selectedBluetoothAddress} onchange={() => bluetoothIdentity = undefined} aria-label="Paired Bluetooth device" disabled={busy || recording || replaying || bluetoothDevices.length === 0 || researchRunView.running}>

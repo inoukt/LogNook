@@ -29,8 +29,8 @@ The copied configuration points at the current LogNook executable and its tempor
 - `get_status`, `list_adapters`, and `list_signals` inspect connections and the standard PID set. Status reports OBD and CAN connection state separately, including each adapter identity, the current OBD connection generation, and per-operation diagnostic capability flags.
 - `can_obd` provides typed `discover`, `identify`, `connect`, `select`, `status`, `disconnect`, and `cancel` operations for normal Candlelight GS-USB OBD logging. Identify reads USB identity only and sends no CAN frame. Connect uses 11-bit CAN at 500 kbit/s, discovers generic Mode 01 support pages, rejects multiple ECU responders, and feeds selected supported PIDs into the normal live sample/recording pipeline. It does not scan OEM identifiers or run VIN/profile recognition. Use `cancel` while connect is in progress; it does not wait for the engine mutex.
 - `list_log_sources` lists bounded live PID/CAN buffers plus saved app recordings and agent CAN captures. `query_log_range` reads an elapsed-time range in milliseconds with optional PID/CAN-ID filters; responses cap at 1,000 rows and report truncation. A known external `.lognook` or `.candump.csv` path can also be queried.
-- After the operator chooses **MEDG fast log → Follow live CSV**, these same log tools can query `medg_map_boost_psi`, `medg_global_knock_correction`, and `medg_cylinder_1_ignition`. The channels use their individual observation times and become available as the selected logger file supplies fresh data.
-- Direct OpenPort MEDG9.8.1 tuning is available through `connect_adapter` with `choice.kind: "open_port2_medg981"` and a provider ID from adapter discovery. Set `profile_standby` to `false`. An empty `log_signal_ids` selects the three MEDG channels above. The connection verifies strategy `BA8A-14C204-KE` in the extended session. Use `disconnect_adapter` or the OBD source disconnect to close it. The same live and recording log tools read the resulting samples.
+- After the operator chooses **MEDG fast log → Follow live CSV**, these same log tools can query `medg_map_boost_psi`, `medg_global_knock_correction`, `medg_cylinder_1_ignition`, and up to 15 additional MEDG9.8.1 channels (`medg_rpm`, `medg_vss_mph`, `medg_pedal`, `medg_wgdc`, `medg_lambda_act`, `medg_lambda_wot`, `medg_rail_act_psi`, `medg_rail_des_psi`, `medg_vct_des_deg`, `medg_ect_f`, `medg_act_f`, `medg_tip_des_boost_psi`, `medg_tr_reason`, `medg_cyl_cut`, `medg_gear_pn`) when present in the CSV header. The core channels use their individual observation times and optional channels emit once per fresh ECU snapshot timestamp.
+- Direct OpenPort MEDG9.8.1 tuning is available through `connect_adapter` with `choice.kind: "open_port2_medg981"`, a `provider_id` from adapter discovery, and optional `can5: false | true` (defaults to `false`, which uses read-only native Ford `0x2C + 0x2A` periodic streaming with zero `0x3D` writes; `can5: true` opts into `LiveBase v2` 50 Hz `CAN5` broadcast gated on `BLD1`). Set `profile_standby` to `false`. An empty `log_signal_ids` logs all 18 MEDG channels and graphs the 3 core tuning channels by default. The connection verifies strategy `BA8A-14C204-KE` in the extended session. Use `disconnect_adapter` or the OBD source disconnect to stop streaming and restore the default diagnostic session. The same live and recording log tools read the resulting samples.
 - `connect_adapter` uses the existing owners. OpenPort choices include normal OBD-II CAN and a dedicated `open_port2_subaru_ssm` mode for Subaru SSM K-Line. The latter does not start standard OBD polling or diagnostics. `disconnect_source` with `source: "obd"` or `"can"` disconnects only that source; `disconnect_adapter` disconnects both. Check `get_status` after a partial disconnect. A passive CAN Workbench connection does not transmit; CAN OBD connect performs generic PID discovery. Normal OBD logging and CAN Workbench cannot own the same physical USB interface/channel at once; different channels or devices have separate leases.
 - `set_signal_selection` updates logged and graphed PIDs; the OBD poll selection cannot change while OBD is connected. CAN field graph selection remains independent.
 - `search_oem_candidates` and `try_oem_candidate` find catalog-backed candidates and run one selected request. Results retain route/source and response evidence; they do not validate a decoder or vehicle support.
@@ -39,13 +39,16 @@ The copied configuration points at the current LogNook executable and its tempor
   and limit, and returns only eligible definitions. Start takes that vehicle ID,
   candidate IDs, and the current `adapter_id`/`connection_generation`; Stop is
   bound to the same connection. The UI and MCP use the same source-revision,
-  physical validation and scheduler checks. SX, ELM327, A30, OpenPort and
-  Candlelight OBD use their existing owners. Raw request bytes and validation
-  overrides are unavailable. The current catalog has no validated automatic
-  definitions, so search can legitimately return no eligible entries. Stopping
-  removes the OEM plan while ordinary OBD logging continues. As with normal
-  acquisition, an explicitly started plan continues until Stop/disconnect;
-  locking Agent Access prevents new MCP commands.
+  physical validation, scheduler, and read-only transport optimizations (including
+  self-paced polling, probed multi-PID Mode `0x01`, per-group OEM backoff, and
+  probed UDS Mode `0x22` multi-DID batching with automatic single-DID fallback;
+  no new write capabilities). SX, ELM327, A30, OpenPort and Candlelight OBD use
+  their existing owners. Raw request bytes and validation overrides are
+  unavailable. The current catalog has no validated automatic definitions, so
+  search can legitimately return no eligible entries. Stopping removes the OEM
+  plan while ordinary OBD logging continues. As with normal acquisition, an
+  explicitly started plan continues until Stop/disconnect; locking Agent Access
+  prevents new MCP commands.
 - `oem_discovery` exposes the OEM list's shared one-shot queue. Its typed `operation`
   supports `status`, `search`, `set_auto_try`, `enqueue_visible`, `try_filtered`
   and `stop`. Mutating starts/enqueues require the current `adapter_id` and

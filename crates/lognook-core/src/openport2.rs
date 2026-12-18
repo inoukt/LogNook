@@ -5,7 +5,7 @@ use crate::{
     DiagnosticQueryRequest, DiagnosticRead, DiagnosticReadKind, DiagnosticReport,
     DiagnosticRequest, DiagnosticSink, HardwareAdapter, OemCandidateOutcome, OemCandidateResponse,
     OemCandidateTryResult, OemCandidateTrySpec, ResearchTestRequest, ResearchTestResult,
-    adapter::collect_samples_independently,
+    adapter::{collect_samples_independently, oem_multi_did_result},
     build_oem_candidate_command,
     communication_trace::CommunicationSink,
     decode_oem_candidate_payload,
@@ -15,20 +15,22 @@ use crate::{
         SampleQuality, SignalDefinition,
     },
     obdlink_sx_protocol::{
-        SupportedPidRange, decode_signal, parse_mode01_payload, parse_supported_pid_payload,
+        Mode01Response, SupportedPidRange, decode_signal, mode01_pid_data_width,
+        parse_mode01_payload, parse_supported_pid_payload,
     },
     simulator::standard_obd_signals,
     vehicle_diagnostics::{malformed_response, now_unix_ms},
 };
 use lognook_j2534_protocol::{
-    J2534Identity, J2534ProviderDiscovery, Mode01Payload, Mode09Failure, Mode09MalformedFrame,
-    Mode09Payload, Mode09Response, OemCandidateMalformedFrame, OemCandidateRequestKind,
-    OemCandidateResponse as WorkerOemCandidateResponse, StandardDtcMalformedFrame,
-    StandardDtcResponse, StandardDtcService, WorkerErrorKind, WorkerRequest, WorkerResponse,
-    validate_oem_candidate_request_fields,
+    J2534Identity, J2534ProviderDiscovery, MAX_MODE01_BATCH_GROUPS, MAX_MODE01_PIDS_PER_GROUP,
+    Medg981Transport, Mode01BatchGroupResponse, Mode01Payload, Mode09Failure,
+    Mode09MalformedFrame, Mode09Payload, Mode09Response, OemCandidateMalformedFrame,
+    OemCandidateRequestKind, OemCandidateResponse as WorkerOemCandidateResponse,
+    StandardDtcMalformedFrame, StandardDtcResponse, StandardDtcService, WorkerErrorKind,
+    WorkerRequest, WorkerResponse, validate_oem_candidate_request_fields,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -291,15 +293,25 @@ pub struct OpenPort2Adapter {
     worker_path: PathBuf,
     provider_id: String,
     mode: OpenPort2Mode,
+    medg_can5: bool,
     session: Option<Box<dyn WorkerSession>>,
     connected: bool,
     device: Option<DeviceDescriptor>,
     started: Option<Instant>,
     medg: medg981::TuningMeasurements,
+    mode01_multi_pid: MultiPidSupport,
     ecu_id: Option<String>,
     supported_pids: HashSet<u8>,
     diagnostic_sink: DiagnosticSink,
     communication_sink: Option<CommunicationSink>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MultiPidSupport {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -316,11 +328,13 @@ impl OpenPort2Adapter {
             worker_path,
             provider_id,
             mode: OpenPort2Mode::ObdCan,
+            medg_can5: false,
             session: None,
             connected: false,
             device: None,
             started: None,
             medg: Default::default(),
+            mode01_multi_pid: MultiPidSupport::Unknown,
             ecu_id: None,
             supported_pids: HashSet::new(),
             diagnostic_sink: noop_diagnostic_sink(),
@@ -335,8 +349,13 @@ impl OpenPort2Adapter {
     }
 
     pub fn new_medg981(worker_path: PathBuf, provider_id: String) -> Self {
+        Self::new_medg981_with_can5(worker_path, provider_id, false)
+    }
+
+    pub fn new_medg981_with_can5(worker_path: PathBuf, provider_id: String, can5: bool) -> Self {
         let mut adapter = Self::new(worker_path, provider_id);
         adapter.mode = OpenPort2Mode::Medg981;
+        adapter.medg_can5 = can5;
         adapter
     }
 
@@ -347,6 +366,7 @@ impl OpenPort2Adapter {
     }
 
     fn connect_inner(&mut self) -> Result<ConnectionCapabilities, LogNookError> {
+        self.mode01_multi_pid = MultiPidSupport::Unknown;
         if self.session.is_none() {
             let mut client = WorkerClient::spawn(&self.worker_path)?;
             if let Some(sink) = &self.communication_sink {
@@ -365,10 +385,15 @@ impl OpenPort2Adapter {
             },
             OpenPort2Mode::Medg981 => WorkerRequest::ConnectMedg981 {
                 provider_id: self.provider_id.clone(),
+                can5: self.medg_can5,
             },
         };
-        let identity = match session.request_with_progress(request, &sink)? {
-            WorkerResponse::Connected { identity } => identity,
+        let (identity, medg_transport) = match session.request_with_progress(request, &sink)? {
+            WorkerResponse::Connected { identity } => (identity, Medg981Transport::Polling),
+            WorkerResponse::Medg981Connected {
+                identity,
+                transport,
+            } => (identity, transport),
             response => return Err(unexpected_worker_response("connect", response)),
         };
         self.connected = true;
@@ -377,11 +402,18 @@ impl OpenPort2Adapter {
 
         if self.mode == OpenPort2Mode::Medg981 {
             self.started = Some(Instant::now());
-            self.medg = Default::default();
+            self.medg = medg981::TuningMeasurements::new(medg_transport);
+            let protocol = match medg_transport {
+                Medg981Transport::Can5 => "MEDG9.8.1 via OpenPort 2.0 (CAN5 50 Hz stream)",
+                Medg981Transport::Periodic2a => {
+                    "MEDG9.8.1 via OpenPort 2.0 (0x2C+0x2A 15 Hz periodic stream)"
+                }
+                Medg981Transport::Polling => "MEDG9.8.1 via OpenPort 2.0 (direct polling)",
+            };
             return Ok(ConnectionCapabilities {
                 device,
-                protocol: "MEDG9.8.1 via OpenPort 2.0 J2534".into(),
-                read_only: true,
+                protocol: protocol.into(),
+                read_only: medg_transport != Medg981Transport::Can5,
                 diagnostics: crate::DiagnosticCapabilities::default(),
                 supported_signals: crate::medg_tuning_log::medg_signal_definitions(),
             });
@@ -457,8 +489,126 @@ impl OpenPort2Adapter {
             WorkerResponse::Mode01Responses { .. } => Err(LogNookError::signal(
                 "Multiple ECU responders are not supported by the OpenPort adapter",
             )),
+            WorkerResponse::Error {
+                kind: WorkerErrorKind::NoResponse | WorkerErrorKind::Timeout,
+                message,
+            } => Err(LogNookError::transient_signal(format!(
+                "OpenPort Mode 01 PID {pid:02X} read failed: {message}"
+            ))),
             response => Err(unexpected_worker_response("Mode 01 PID read", response)),
         }
+    }
+
+    fn read_mode01_batch(
+        &mut self,
+        groups: Vec<Vec<u8>>,
+    ) -> Result<Vec<Mode01BatchGroupResponse>, LogNookError> {
+        let mut results = Vec::with_capacity(groups.len());
+        for chunk in groups.chunks(MAX_MODE01_BATCH_GROUPS) {
+            let session = self
+                .session
+                .as_deref_mut()
+                .ok_or_else(|| LogNookError::new("OpenPort adapter is not connected"))?;
+            let sink =
+                contextual_sink(&self.diagnostic_sink, &self.provider_id, "acquisition");
+            match session.request_with_progress(
+                WorkerRequest::ReadMode01Batch {
+                    groups: chunk.to_vec(),
+                },
+                &sink,
+            )? {
+                WorkerResponse::Mode01BatchResponses { groups } => results.extend(groups),
+                response => {
+                    return Err(unexpected_worker_response("Mode 01 PID batch read", response));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn poll_mode01_batch(
+        &mut self,
+        pids: &[u8],
+        ecu_id: &str,
+        results: &mut HashMap<u8, Result<Mode01Response, LogNookError>>,
+    ) -> Result<(), LogNookError> {
+        let packed_groups = pack_mode01_groups(pids);
+        let first_multi_group = packed_groups
+            .iter()
+            .enumerate()
+            .find(|(_, group)| group.len() >= 2)
+            .map(|(index, _)| index);
+        match (self.mode01_multi_pid, first_multi_group) {
+            (MultiPidSupport::Unknown, Some(index)) => {
+                let probe_group = packed_groups[index].clone();
+                let probe = self.read_mode01_batch(vec![probe_group.clone()])?;
+                let supported = probe.len() == 1
+                    && match &probe[0] {
+                        Mode01BatchGroupResponse::Payloads { responses } => {
+                            mode01_group_decodes_cleanly(ecu_id, &probe_group, responses)
+                        }
+                        Mode01BatchGroupResponse::Error { .. } => false,
+                    };
+                if supported {
+                    self.mode01_multi_pid = MultiPidSupport::Supported;
+                    record_mode01_batch_results(&probe_group, &probe[0], ecu_id, results);
+                    let remaining = packed_groups
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(group_index, _)| *group_index != index)
+                        .map(|(_, group)| group)
+                        .collect::<Vec<_>>();
+                    if !remaining.is_empty() {
+                        let responses = self.read_mode01_batch(remaining.clone())?;
+                        if responses.len() != remaining.len() {
+                            return Err(LogNookError::new(
+                                "OpenPort worker returned a mismatched Mode 01 batch response",
+                            ));
+                        }
+                        for (group, response) in remaining.iter().zip(responses.iter()) {
+                            record_mode01_batch_results(group, response, ecu_id, results);
+                        }
+                    }
+                } else {
+                    self.mode01_multi_pid = MultiPidSupport::Unsupported;
+                    self.read_single_pid_groups(pids, ecu_id, results)?;
+                }
+            }
+            (MultiPidSupport::Supported, _) => {
+                let responses = self.read_mode01_batch(packed_groups.clone())?;
+                if responses.len() != packed_groups.len() {
+                    return Err(LogNookError::new(
+                        "OpenPort worker returned a mismatched Mode 01 batch response",
+                    ));
+                }
+                for (group, response) in packed_groups.iter().zip(responses.iter()) {
+                    record_mode01_batch_results(group, response, ecu_id, results);
+                }
+            }
+            _ => {
+                self.read_single_pid_groups(pids, ecu_id, results)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_single_pid_groups(
+        &mut self,
+        pids: &[u8],
+        ecu_id: &str,
+        results: &mut HashMap<u8, Result<Mode01Response, LogNookError>>,
+    ) -> Result<(), LogNookError> {
+        let groups = pids.iter().map(|pid| vec![*pid]).collect::<Vec<_>>();
+        let responses = self.read_mode01_batch(groups.clone())?;
+        if responses.len() != groups.len() {
+            return Err(LogNookError::new(
+                "OpenPort worker returned a mismatched Mode 01 batch response",
+            ));
+        }
+        for (group, response) in groups.iter().zip(responses.iter()) {
+            record_mode01_batch_results(group, response, ecu_id, results);
+        }
+        Ok(())
     }
 
     fn read_standard_pid_query(
@@ -852,6 +1002,174 @@ impl OpenPort2Adapter {
         })
     }
 
+    fn read_oem_multi_did_group(
+        &mut self,
+        specs: &[OemCandidateTrySpec],
+    ) -> Result<Vec<OemCandidateTryResult>, LogNookError> {
+        if self.mode == OpenPort2Mode::SubaruSsm {
+            return Err(LogNookError::new(
+                "Connect OpenPort 2 in OBD-II CAN mode for generic OEM CAN reads",
+            ));
+        }
+        let (request, expected) = oem_candidate_batch_worker_request(specs)?;
+        if !self.connected {
+            return Err(LogNookError::new("OpenPort adapter is not connected"));
+        }
+        let device = self
+            .device
+            .clone()
+            .ok_or_else(|| LogNookError::new("OpenPort adapter identity is unavailable"))?;
+        let (request_id, response_id, request_bytes) = oem_candidate_route_and_bytes(&request);
+        let exact_adapter_command = format!(
+            "J2534 ISO15765 CAN 11/500 TX {request_id:03X} {} -> RX {response_id:03X}",
+            hex_bytes(&request_bytes)
+        );
+        let started_at_unix_ms = now_unix_ms();
+        let started = Instant::now();
+        let sink = contextual_sink(
+            &self.diagnostic_sink,
+            &self.provider_id,
+            "oem_candidate_read",
+        );
+        let response = self
+            .session
+            .as_deref_mut()
+            .expect("connected OpenPort adapter has a worker session")
+            .request_with_progress(request, &sink);
+        let fallback_latency_ms = elapsed_ms(started);
+        let raw_response: String;
+        let (responder, payload, response_latency_us) = match response {
+            Ok(WorkerResponse::OemCandidateResponses { mut responses }) => {
+                raw_response = responses
+                    .iter()
+                    .filter_map(oem_candidate_raw_response_line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let primary_index = responses
+                    .iter()
+                    .position(|response| {
+                        let pending = matches!(
+                            response,
+                            WorkerOemCandidateResponse::Payload(payload)
+                                if oem_candidate_is_pending_payload(&payload.bytes, "22")
+                        );
+                        !pending
+                            && matches!(
+                                response,
+                                WorkerOemCandidateResponse::Payload(_)
+                                    | WorkerOemCandidateResponse::MalformedFrame(_)
+                            )
+                    })
+                    .or_else(|| {
+                        responses.iter().position(|response| {
+                            matches!(response, WorkerOemCandidateResponse::Failure(_))
+                        })
+                    });
+                match primary_index.map(|index| responses.remove(index)) {
+                    Some(WorkerOemCandidateResponse::Payload(payload)) => (
+                        Some(format!("{:03X}", payload.response_id)),
+                        payload.bytes,
+                        payload.latency_us,
+                    ),
+                    Some(WorkerOemCandidateResponse::MalformedFrame(frame)) => {
+                        return Err(LogNookError::signal(format!(
+                            "Mode 22 multi-DID unpack failed: {}",
+                            frame.detail
+                        )));
+                    }
+                    Some(WorkerOemCandidateResponse::Failure(failure)) => {
+                        let message = format!(
+                            "OpenPort {:?}: {}",
+                            failure.kind, failure.message
+                        );
+                        return Err(match failure.kind {
+                            WorkerErrorKind::NoResponse | WorkerErrorKind::Timeout => {
+                                LogNookError::new(message)
+                            }
+                            _ => LogNookError::signal(format!(
+                                "Mode 22 multi-DID unpack failed: {message}"
+                            )),
+                        });
+                    }
+                    None => {
+                        return Err(LogNookError::new(
+                            "OpenPort returned no response for the Mode 22 multi-DID request",
+                        ));
+                    }
+                }
+            }
+            Ok(WorkerResponse::Error { kind, message }) => {
+                let message = format!("OpenPort {kind:?}: {message}");
+                return Err(match kind {
+                    WorkerErrorKind::NoResponse | WorkerErrorKind::Timeout => {
+                        LogNookError::new(message)
+                    }
+                    _ => LogNookError::signal(format!(
+                        "Mode 22 multi-DID unpack failed: {message}"
+                    )),
+                });
+            }
+            Ok(response) => {
+                return Err(LogNookError::signal(format!(
+                    "Mode 22 multi-DID unpack failed: Unexpected worker response: {response:?}"
+                )));
+            }
+            Err(error) => return Err(LogNookError::new(error.to_string())),
+        };
+        let template = OemCandidateTryResult {
+            candidate_id: specs[0].candidate.candidate_id.clone(),
+            exact_adapter_command,
+            adapter: device,
+            protocol: "ISO 15765 over J2534 (CAN 11/500) via OpenPort 2.0".into(),
+            started_at_unix_ms,
+            latency_ms: if response_latency_us == 0 {
+                fallback_latency_ms
+            } else {
+                response_latency_us / 1_000
+            },
+            outcome: OemCandidateOutcome::NoResponse,
+            raw_response,
+            responder_header: None,
+            response_payload: Vec::new(),
+            negative_response_code: None,
+            decoded_value: None,
+            decode_error: None,
+            error: None,
+            evidence_saved: false,
+            evidence_save_error: None,
+        };
+        if payload.len() == 3 && payload[0] == 0x7F && payload[1] == 0x22 {
+            return Ok(specs
+                .iter()
+                .map(|spec| {
+                    oem_multi_did_result(spec, &template, responder.as_deref(), &payload)
+                })
+                .collect());
+        }
+        let unpacked = crate::oem_catalog::unpack_mode22_multi_did(&payload, &expected)
+            .map_err(|error| {
+                LogNookError::signal(format!("Mode 22 multi-DID unpack failed: {error}"))
+            })?;
+        let canonical_by_did: HashMap<u16, Vec<u8>> = unpacked.into_iter().collect();
+        let mut results = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let did = u16::from_str_radix(&spec.candidate.identifier, 16)
+                .map_err(|error| LogNookError::new(error.to_string()))?;
+            let canonical = canonical_by_did.get(&did).ok_or_else(|| {
+                LogNookError::signal(format!(
+                    "Mode 22 multi-DID unpack failed: missing DID {did:04X}"
+                ))
+            })?;
+            results.push(oem_multi_did_result(
+                spec,
+                &template,
+                responder.as_deref(),
+                canonical,
+            ));
+        }
+        Ok(results)
+    }
+
     fn read_subaru_ssm_group(
         &mut self,
         specs: &[OemCandidateTrySpec],
@@ -1082,6 +1400,12 @@ impl HardwareAdapter for OpenPort2Adapter {
             .map(|signal| signal.pid)
             .filter(|pid| seen_pids.insert(*pid))
             .collect::<Vec<_>>();
+        let mut batch_results: Option<HashMap<u8, Result<Mode01Response, LogNookError>>> = None;
+        if pids.len() >= 2 {
+            let mut results = HashMap::new();
+            self.poll_mode01_batch(&pids, &ecu_id, &mut results)?;
+            batch_results = Some(results);
+        }
         let sink = self.diagnostic_sink.clone();
         collect_samples_independently(&pids, |pid| {
             let signal_ids = signals
@@ -1096,14 +1420,22 @@ impl HardwareAdapter for OpenPort2Adapter {
                 "pid_read",
                 signal_ids,
                 || {
-                    let payload = self.read_pid(*pid)?;
-                    if !payload.ecu_id.eq_ignore_ascii_case(&ecu_id) {
-                        return Err(LogNookError::new(
-                            "ECU identity changed during the OpenPort session",
-                        ));
-                    }
-                    let response = parse_mode01_payload(ecu_id.clone(), &payload.bytes, *pid)
-                        .map_err(|error| LogNookError::signal(error.to_string()))?;
+                    let response = if let Some(results) = batch_results.as_mut() {
+                        results.remove(pid).unwrap_or_else(|| {
+                            Err(LogNookError::signal(format!(
+                                "OpenPort omitted the Mode 01 batch result for PID {pid:02X}"
+                            )))
+                        })?
+                    } else {
+                        let payload = self.read_pid(*pid)?;
+                        if !payload.ecu_id.eq_ignore_ascii_case(&ecu_id) {
+                            return Err(LogNookError::new(
+                                "ECU identity changed during the OpenPort session",
+                            ));
+                        }
+                        parse_mode01_payload(ecu_id.clone(), &payload.bytes, *pid)
+                            .map_err(|error| LogNookError::signal(error.to_string()))?
+                    };
                     let mut pid_samples = Vec::new();
                     for signal in signals.iter().filter(|signal| signal.pid == *pid) {
                         let canonical = catalog
@@ -1181,6 +1513,21 @@ impl HardwareAdapter for OpenPort2Adapter {
         }
     }
 
+    fn execute_oem_multi_did_group(
+        &mut self,
+        specs: &[OemCandidateTrySpec],
+    ) -> Result<Vec<OemCandidateTryResult>, LogNookError> {
+        if specs
+            .first()
+            .is_some_and(|spec| spec.candidate.service == "SSM-KWP")
+        {
+            return Err(LogNookError::new(
+                "Subaru SSM reads use their dedicated K-Line group plan",
+            ));
+        }
+        self.read_oem_multi_did_group(specs)
+    }
+
     fn execute_research_test(
         &mut self,
         request: ResearchTestRequest,
@@ -1234,10 +1581,7 @@ impl HardwareAdapter for OpenPort2Adapter {
     }
 
     fn sample_interval(&self) -> std::time::Duration {
-        if self.mode == OpenPort2Mode::Medg981 {
-            return std::time::Duration::from_millis(20);
-        }
-        // Each bounded, serialized J2534 exchange already waits for the ECU.
+        // Each bounded, serialized J2534 exchange (or CAN drain) already paces on the ECU.
         // An extra cycle delay needlessly caps measured live response throughput.
         std::time::Duration::ZERO
     }
@@ -1252,16 +1596,168 @@ impl HardwareAdapter for OpenPort2Adapter {
         self.connected = false;
         self.device = None;
         self.started = None;
+        self.mode01_multi_pid = MultiPidSupport::Unknown;
         self.ecu_id = None;
         self.supported_pids.clear();
+    }
+}
+
+fn pack_mode01_groups(pids: &[u8]) -> Vec<Vec<u8>> {
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    for pid in pids {
+        if mode01_pid_data_width(*pid).is_none() {
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+            groups.push(vec![*pid]);
+        } else {
+            current.push(*pid);
+            if current.len() == MAX_MODE01_PIDS_PER_GROUP {
+                groups.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+fn mode01_group_decodes_cleanly(
+    ecu_id: &str,
+    group: &[u8],
+    responses: &[Mode01Payload],
+) -> bool {
+    if responses.len() != 1 {
+        return false;
+    }
+    let payload = &responses[0];
+    payload.ecu_id.eq_ignore_ascii_case(ecu_id)
+        && parse_mode01_group_payload(ecu_id, &payload.bytes, group).is_ok()
+}
+
+fn parse_mode01_group_payload(
+    ecu_id: &str,
+    payload: &[u8],
+    group: &[u8],
+) -> Result<Vec<Mode01Response>, String> {
+    if payload.first() == Some(&0x7F) {
+        let first_pid = group.first().copied().unwrap_or(0);
+        return Err(parse_mode01_payload(ecu_id.to_owned(), payload, first_pid)
+            .err()
+            .unwrap_or_else(|| "negative Mode 01 response".into()));
+    }
+    if payload.first() != Some(&0x41) {
+        return Err("Mode 01 group response must start with service 0x41".into());
+    }
+    let canonical_for = |pid: u8| -> Result<Vec<u8>, String> {
+        let mut offset = 1;
+        while offset < payload.len() {
+            let response_pid = payload[offset];
+            let width = mode01_pid_data_width(response_pid).ok_or_else(|| {
+                format!("Unknown Mode 01 PID {response_pid:02X} in combined response")
+            })?;
+            let start = offset + 1;
+            let end = start + width;
+            if end > payload.len() {
+                return Err(format!("Mode 01 PID {response_pid:02X} response is truncated"));
+            }
+            if response_pid == pid {
+                let mut canonical = vec![0x41, pid];
+                canonical.extend_from_slice(&payload[start..end]);
+                return Ok(canonical);
+            }
+            offset = end;
+        }
+        Err(format!(
+            "Mode 01 PID {pid:02X} was omitted from the combined response"
+        ))
+    };
+    group
+        .iter()
+        .map(|pid| {
+            let canonical = canonical_for(*pid)?;
+            parse_mode01_payload(ecu_id.to_owned(), &canonical, *pid)
+        })
+        .collect()
+}
+
+fn record_mode01_batch_results(
+    group: &[u8],
+    response: &Mode01BatchGroupResponse,
+    ecu_id: &str,
+    results: &mut HashMap<u8, Result<Mode01Response, LogNookError>>,
+) {
+    match response {
+        Mode01BatchGroupResponse::Payloads { responses } => {
+            if responses.is_empty() {
+                for pid in group {
+                    results.insert(
+                        *pid,
+                        Err(LogNookError::transient_signal(format!(
+                            "OpenPort returned no response for Mode 01 PID {pid:02X}"
+                        ))),
+                    );
+                }
+            } else if responses.len() > 1 {
+                for pid in group {
+                    results.insert(
+                        *pid,
+                        Err(LogNookError::signal(
+                            "Multiple ECU responders are not supported by the OpenPort adapter",
+                        )),
+                    );
+                }
+            } else {
+                let payload = &responses[0];
+                if !payload.ecu_id.eq_ignore_ascii_case(ecu_id) {
+                    for pid in group {
+                        results.insert(
+                            *pid,
+                            Err(LogNookError::new(
+                                "ECU identity changed during the OpenPort session",
+                            )),
+                        );
+                    }
+                } else {
+                    match parse_mode01_group_payload(ecu_id, &payload.bytes, group) {
+                        Ok(responses) => {
+                            for response in responses {
+                                let pid = response.raw_bytes[1];
+                                results.insert(pid, Ok(response));
+                            }
+                        }
+                        Err(error) => {
+                            for pid in group {
+                                results.insert(*pid, Err(LogNookError::signal(error.clone())));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Mode01BatchGroupResponse::Error { kind, message } => {
+            for pid in group {
+                let error = match kind {
+                    WorkerErrorKind::NoResponse | WorkerErrorKind::Timeout => {
+                        LogNookError::transient_signal(format!(
+                            "OpenPort Mode 01 PID {pid:02X} read failed: {message}"
+                        ))
+                    }
+                    _ => LogNookError::signal(format!(
+                        "OpenPort Mode 01 PID {pid:02X} batch read failed: {message}"
+                    )),
+                };
+                results.insert(*pid, Err(error));
+            }
+        }
     }
 }
 
 fn oem_candidate_worker_request(spec: &OemCandidateTrySpec) -> Result<WorkerRequest, LogNookError> {
     build_oem_candidate_command(spec)?;
     let candidate = &spec.candidate;
-    let request_id = oem_candidate_can_id(&candidate.request_header, "request")?;
-    let response_id = oem_candidate_can_id(&candidate.response_header, "response")?;
     let request = match candidate.service.as_str() {
         "21" => OemCandidateRequestKind::Mode21 {
             identifier: u8::from_str_radix(&candidate.identifier, 16)
@@ -1277,6 +1773,34 @@ fn oem_candidate_worker_request(spec: &OemCandidateTrySpec) -> Result<WorkerRequ
             ));
         }
     };
+    oem_candidate_worker_request_with_kind(spec, request)
+}
+
+fn oem_candidate_batch_worker_request(
+    specs: &[OemCandidateTrySpec],
+) -> Result<(WorkerRequest, Vec<(u16, usize)>), LogNookError> {
+    let expected = crate::oem_catalog::mode22_batch_expected(specs).map_err(LogNookError::new)?;
+    for spec in specs {
+        build_oem_candidate_command(spec)?;
+    }
+    let first = specs
+        .first()
+        .ok_or_else(|| LogNookError::new("Mode 22 multi-DID group is empty"))?;
+    let dids = expected.iter().map(|(did, _)| *did).collect::<Vec<_>>();
+    let request = oem_candidate_worker_request_with_kind(
+        first,
+        OemCandidateRequestKind::Mode22Batch { dids },
+    )?;
+    Ok((request, expected))
+}
+
+fn oem_candidate_worker_request_with_kind(
+    spec: &OemCandidateTrySpec,
+    request: OemCandidateRequestKind,
+) -> Result<WorkerRequest, LogNookError> {
+    let candidate = &spec.candidate;
+    let request_id = oem_candidate_can_id(&candidate.request_header, "request")?;
+    let response_id = oem_candidate_can_id(&candidate.response_header, "response")?;
     if let Some(catalog_sha256) = spec.local_subaru_catalog_sha256() {
         lognook_j2534_protocol::validate_subaru_catalog_request_fields(
             &candidate.candidate_id,
@@ -1367,6 +1891,14 @@ fn oem_candidate_route_and_bytes(request: &WorkerRequest) -> (u16, u16, Vec<u8>)
         OemCandidateRequestKind::Mode21 { identifier } => vec![0x21, *identifier],
         OemCandidateRequestKind::Mode22 { did } => {
             vec![0x22, (*did >> 8) as u8, *did as u8]
+        }
+        OemCandidateRequestKind::Mode22Batch { dids } => {
+            let mut bytes = vec![0x22];
+            for did in dids {
+                bytes.push((*did >> 8) as u8);
+                bytes.push(*did as u8);
+            }
+            bytes
         }
     };
     (*request_id, *response_id, bytes)
@@ -1784,6 +2316,159 @@ fn now_unix_ns() -> i64 {
         .unwrap_or_default()
         .as_nanos()
         .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod fast_multi_did_tests {
+    use super::*;
+    use lognook_j2534_protocol::{
+        J2534Identity, Mode01Payload, OemCandidatePayload,
+        OemCandidateResponse as WorkerOemCandidateResponse,
+    };
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    struct MultiDidSession {
+        responses: VecDeque<Result<WorkerResponse, String>>,
+        requests: Arc<Mutex<Vec<WorkerRequest>>>,
+    }
+
+    impl WorkerSession for MultiDidSession {
+        fn request(
+            &mut self,
+            request: WorkerRequest,
+        ) -> Result<WorkerResponse, LogNookError> {
+            self.requests.lock().unwrap().push(request);
+            self.responses
+                .pop_front()
+                .unwrap_or_else(|| Err("unexpected worker request".into()))
+                .map_err(LogNookError::new)
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    fn spec(did: &str) -> OemCandidateTrySpec {
+        OemCandidateTrySpec {
+            source_policy: crate::OemCandidateSourcePolicy::IndexedPack,
+            value_format: "uint".into(),
+            candidate: crate::OemCandidate {
+                candidate_id: format!("ford-mode22-{did}"),
+                source_id: "OBDB_FORD_TEST".into(),
+                family: "Ford".into(),
+                brand: "Ford".into(),
+                model_scope: "Flex 2011".into(),
+                service: "22".into(),
+                identifier: did.into(),
+                request_header: "7E0".into(),
+                response_header: "7E8".into(),
+                frequency_hz: None,
+                module_type: "Engine".into(),
+                category: "Engine".into(),
+                name: format!("Mode 22 DID {did}"),
+                signal_source_id: "test".into(),
+                bit_offset: Some(0),
+                bit_length: Some(8),
+                formula: "x".into(),
+                decoder_json: r#"{"bix":0,"len":8,"unit":"rpm"}"#.into(),
+                unit: "rpm".into(),
+                year_filter_json: "{}".into(),
+                ecu_filter: "7E8".into(),
+                source_blob_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                research_state: "community_reference".into(),
+                vehicle_validation: "not_tested".into(),
+                auto_request: false,
+                confidence: "research".into(),
+                notes: String::new(),
+                suggested_metric: "engine_rpm".into(),
+                source_scope: "test fixture".into(),
+                applicability_specificity: 1,
+                min_value: None,
+                max_value: None,
+                source_url: Some("https://example.test/ford".into()),
+                license: Some("CC BY-SA 4.0".into()),
+                license_url: Some("https://creativecommons.org/licenses/by-sa/4.0/".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn openport_mode22_multi_did_reads_three_dids_in_one_request() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let session = MultiDidSession {
+            responses: VecDeque::from([
+                Ok(WorkerResponse::Connected {
+                    identity: J2534Identity {
+                        firmware: "OPTA firmware".into(),
+                        dll_version: "1.2.3".into(),
+                        api_version: "04.04".into(),
+                    },
+                }),
+                Ok(WorkerResponse::Mode01Responses {
+                    responses: vec![Mode01Payload {
+                        ecu_id: "7E8".into(),
+                        bytes: vec![0x41, 0x00, 0x08, 0x10, 0x00, 0x00],
+                        latency_us: 12_500,
+                    }],
+                }),
+                Ok(WorkerResponse::OemCandidateResponses {
+                    responses: vec![WorkerOemCandidateResponse::Payload(
+                        OemCandidatePayload {
+                            response_id: 0x7E8,
+                            bytes: vec![
+                                0x62, 0xF4, 0x0C, 0x10, 0xF4, 0x0D, 0x20, 0xF4, 0x05, 0x30,
+                            ],
+                            latency_us: 15_000,
+                        },
+                    )],
+                }),
+                Ok(WorkerResponse::Disconnected),
+            ]),
+            requests: requests.clone(),
+        };
+        let mut adapter = OpenPort2Adapter::new(PathBuf::from("worker.exe"), "opta".into())
+            .with_session(Box::new(session));
+        adapter.connect().unwrap();
+        let specs = vec![spec("F40C"), spec("F40D"), spec("F405")];
+        let results = adapter.execute_oem_multi_did_group(&specs).unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.decoded_value.as_ref().unwrap().value.unwrap())
+                .collect::<Vec<_>>(),
+            [16.0, 32.0, 48.0]
+        );
+        assert!(results
+            .iter()
+            .all(|result| result.outcome == OemCandidateOutcome::Positive
+                && result.responder_header.as_deref() == Some("7E8")));
+        assert_eq!(results[0].response_payload, [0x62, 0xF4, 0x0C, 0x10]);
+        assert_eq!(results[1].response_payload, [0x62, 0xF4, 0x0D, 0x20]);
+        assert_eq!(results[2].response_payload, [0x62, 0xF4, 0x05, 0x30]);
+        assert!(results[0].raw_response.contains("62 F4 0C 10"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| matches!(
+                    request,
+                    WorkerRequest::ReadOemCandidate {
+                        request: OemCandidateRequestKind::Mode22Batch { dids },
+                        request_id: 0x7E0,
+                        response_id: 0x7E8,
+                        ..
+                    } if dids == &vec![0xF40C, 0xF40D, 0xF405]
+                ))
+                .count(),
+            1
+        );
+        drop(requests);
+        adapter.disconnect();
+    }
 }
 
 #[cfg(test)]

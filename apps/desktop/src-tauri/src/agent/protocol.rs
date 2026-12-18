@@ -366,6 +366,8 @@ pub enum AgentAdapterChoice {
     },
     OpenPort2Medg981 {
         provider_id: String,
+        #[serde(default)]
+        can5: bool,
     },
     Candlelight {
         id: String,
@@ -1231,7 +1233,12 @@ mod tests {
     fn native_medg_connect_accepts_only_a_provider_as_adapter_input() {
         assert!(matches!(
             decode_request(br#"{"action":"connect_adapter","choice":{"kind":"open_port2_medg981","provider_id":"tactrix-openport2"},"log_signal_ids":[],"profile_standby":false}"#).unwrap(),
-            AgentRequest::ConnectAdapter { choice: AgentAdapterChoice::OpenPort2Medg981 { provider_id }, .. }
+            AgentRequest::ConnectAdapter { choice: AgentAdapterChoice::OpenPort2Medg981 { provider_id, can5: false }, .. }
+                if provider_id == "tactrix-openport2"
+        ));
+        assert!(matches!(
+            decode_request(br#"{"action":"connect_adapter","choice":{"kind":"open_port2_medg981","provider_id":"tactrix-openport2","can5":true},"log_signal_ids":[],"profile_standby":false}"#).unwrap(),
+            AgentRequest::ConnectAdapter { choice: AgentAdapterChoice::OpenPort2Medg981 { provider_id, can5: true }, .. }
                 if provider_id == "tactrix-openport2"
         ));
         assert!(decode_request(br#"{"action":"connect_adapter","choice":{"kind":"open_port2_medg981","provider_id":"tactrix-openport2","request":"2300"},"log_signal_ids":[],"profile_standby":false}"#).is_err());

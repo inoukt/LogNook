@@ -91,7 +91,7 @@ pub use graph_window::{
     query_recording_window,
 };
 pub use lognook_j2534_protocol::{J2534Provider, J2534ProviderDiscovery};
-pub use medg_tuning_log::{MEDG_TUNING_SIGNAL_IDS, MedgTuningLogAdapter};
+pub use medg_tuning_log::{MEDG_CORE_SIGNAL_IDS, MEDG_TUNING_SIGNAL_IDS, MedgTuningLogAdapter};
 pub use model::{
     AutomaticTriggerConfig, AutomaticTriggerStatus, ConnectionCapabilities,
     DerivedSignalDefinition, DeviceDescriptor, EngineEvent, LogNookError, Marker, OemPollingStatus,
