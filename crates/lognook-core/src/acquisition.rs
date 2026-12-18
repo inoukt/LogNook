@@ -3,13 +3,17 @@ use crate::{
     DiagnosticSink, HardwareAdapter, RawAdapterCommand, RawAdapterCommandResult,
     ResearchTestRequest, ResearchTestResult, SignalDefinition,
     model::{LogNookError, OemPollingStatus, Sample, SampleOrigin, SampleQuality},
-    oem_catalog::{OemCandidateTrySpec, OemPollPlan},
+    oem_catalog::{
+        CompiledOemDecoder, OemCandidateTrySpec, OemPollPlan, compile_oem_decoder,
+        decode_compiled_value, is_multi_did_group, oem_group_route, split_multi_did_group,
+    },
     pipeline::SampleSender,
 };
 use crate::derived::CompiledDerivedSignal;
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -21,8 +25,40 @@ use std::{
 
 const MAX_CONSECUTIVE_TRANSIENT_FAILURES: usize = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
-const OEM_POLL_TARGET_INTERVAL: Duration = Duration::from_millis(50);
+const OEM_POLL_MIN_INTERVAL: Duration = Duration::from_millis(5);
 const OEM_POLL_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug)]
+struct OemGroupSchedule {
+    next_due: Instant,
+    backoff: Duration,
+    consecutive_failures: u32,
+}
+
+impl OemGroupSchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_due: now,
+            backoff: OEM_POLL_MIN_INTERVAL,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn record_result(&mut self, needs_backoff: bool, request_started: Instant) {
+        if needs_backoff {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.backoff = self
+                .backoff
+                .max(OEM_POLL_MIN_INTERVAL)
+                .saturating_mul(2)
+                .min(OEM_POLL_MAX_BACKOFF);
+        } else {
+            self.consecutive_failures = 0;
+            self.backoff = OEM_POLL_MIN_INTERVAL;
+        }
+        self.next_due = request_started + self.backoff;
+    }
+}
 
 enum WorkerCommand {
     Stop,
@@ -324,9 +360,11 @@ fn run(
         Instant::now()
     };
     let mut oem_plan: Option<OemPollPlan> = None;
-    let mut next_oem_poll = Instant::now();
-    let mut oem_poll_interval = OEM_POLL_TARGET_INTERVAL;
-    let mut next_oem_group = 0;
+    let mut multi_did_disabled_routes: HashSet<(String, String)> = HashSet::new();
+    let mut oem_decoders: Vec<Vec<CompiledOemDecoder>> = Vec::new();
+    let mut oem_schedules: Vec<OemGroupSchedule> = Vec::new();
+    let mut next_oem_group = 0usize;
+    let mut prefer_oem_poll = false;
     let mut last_oem_success = None;
     let mut pending = None;
     loop {
@@ -344,7 +382,7 @@ fn run(
             .as_ref()
             .is_some_and(|command| matches!(command, WorkerCommand::ReplaceSignals(_, _, _, _)))
         {
-            let Some(WorkerCommand::ReplaceSignals(replacement, replacement_oem_plan, derived_signals, reply)) =
+            let Some(WorkerCommand::ReplaceSignals(replacement, mut replacement_oem_plan, derived_signals, reply)) =
                 pending.take()
             else {
                 unreachable!("selection replacement command was checked above")
@@ -364,6 +402,9 @@ fn run(
                 let _ = reply.send(Err(error));
                 continue;
             }
+            if let Some(plan) = replacement_oem_plan.as_mut() {
+                split_disabled_multi_did_groups(plan, &multi_did_disabled_routes);
+            }
             signals = replacement;
             signal_ids = signals.iter().map(|signal| signal.id.clone()).collect();
             profile_standby = false;
@@ -379,10 +420,11 @@ fn run(
                 })
                 .unwrap_or_default();
             oem_plan = replacement_oem_plan;
+            (oem_decoders, oem_schedules) =
+                compile_oem_plan_state(oem_plan.as_ref(), Instant::now());
             next_oem_group = 0;
+            prefer_oem_poll = false;
             last_oem_success = None;
-            oem_poll_interval = OEM_POLL_TARGET_INTERVAL;
-            next_oem_poll = Instant::now();
             next_poll = Instant::now();
             let _ = reply.send(Ok(()));
             continue;
@@ -401,7 +443,7 @@ fn run(
             .as_ref()
             .is_some_and(|command| matches!(command, WorkerCommand::SetOemPollPlan(_, _)))
         {
-            let Some(WorkerCommand::SetOemPollPlan(plan, reply)) = pending.take() else {
+            let Some(WorkerCommand::SetOemPollPlan(mut plan, reply)) = pending.take() else {
                 unreachable!("the pending command was checked above")
             };
             if let Some(plan) = &plan {
@@ -414,6 +456,9 @@ fn run(
                     let _ = reply.send(Err(error));
                     continue;
                 }
+            }
+            if let Some(plan) = plan.as_mut() {
+                split_disabled_multi_did_groups(plan, &multi_did_disabled_routes);
             }
             let mut status = oem_status
                 .lock()
@@ -429,16 +474,105 @@ fn run(
                 .unwrap_or_default();
             drop(status);
             oem_plan = plan;
+            (oem_decoders, oem_schedules) =
+                compile_oem_plan_state(oem_plan.as_ref(), Instant::now());
             next_oem_group = 0;
+            prefer_oem_poll = false;
             last_oem_success = None;
-            oem_poll_interval = OEM_POLL_TARGET_INTERVAL;
-            next_oem_poll = Instant::now();
             let _ = reply.send(Ok(()));
             continue;
         }
-        // A due poll precedes the pending research read. Serve only one poll here so
-        // slow polls cannot perpetually starve that read by making the next poll due.
-        if !profile_standby && Instant::now() >= next_poll {
+        // Serve at most one due poll before any pending command. When Mode 0x01 and an
+        // OEM group are both due, alternate so either path gets steady progress.
+        let now = Instant::now();
+        let mode01_due = !profile_standby && now >= next_poll;
+        let due_oem_group = if oem_plan.is_some() && !oem_schedules.is_empty() {
+            (0..oem_schedules.len())
+                .map(|offset| (next_oem_group + offset) % oem_schedules.len())
+                .find(|&index| oem_schedules[index].next_due <= now)
+        } else {
+            None
+        };
+        let oem_due = due_oem_group.is_some();
+        let serve_oem = match (mode01_due, oem_due) {
+            (true, true) => prefer_oem_poll,
+            (false, true) => true,
+            _ => false,
+        };
+        if serve_oem {
+            let group_index = due_oem_group.expect("OEM poll was due");
+            let multi_did = is_multi_did_group(
+                &oem_plan
+                    .as_ref()
+                    .expect("OEM poll requires a plan")
+                    .groups[group_index],
+            );
+            if multi_did {
+                let request_started = Instant::now();
+                let outcome = {
+                    let plan = oem_plan.as_ref().expect("OEM poll requires a plan");
+                    poll_oem_multi_did_group(
+                        adapter,
+                        &plan.groups[group_index],
+                        &oem_decoders[group_index],
+                        &output,
+                        &diagnostic_sink,
+                        adapter_id.as_deref(),
+                        &plan.vehicle_id,
+                        acquisition_started,
+                        &oem_status,
+                        &mut last_oem_success,
+                    )
+                };
+                match outcome {
+                    OemMultiPollOutcome::Closed => break,
+                    OemMultiPollOutcome::Done { needs_backoff } => {
+                        oem_schedules[group_index].record_result(needs_backoff, request_started);
+                        let group_count = oem_plan
+                            .as_ref()
+                            .expect("OEM poll requires a plan")
+                            .groups
+                            .len();
+                        next_oem_group = (group_index + 1) % group_count;
+                        prefer_oem_poll = false;
+                    }
+                    OemMultiPollOutcome::Rejected { route } => {
+                        if let Some(route) = route {
+                            multi_did_disabled_routes.insert(route);
+                        }
+                        if let Some(plan) = oem_plan.as_mut() {
+                            split_disabled_multi_did_groups(plan, &multi_did_disabled_routes);
+                        }
+                        (oem_decoders, oem_schedules) =
+                            compile_oem_plan_state(oem_plan.as_ref(), Instant::now());
+                        next_oem_group = 0;
+                        prefer_oem_poll = true;
+                    }
+                }
+            } else {
+                let plan = oem_plan.as_ref().expect("OEM poll requires a plan");
+                let group = &plan.groups[group_index];
+                let decoders = &oem_decoders[group_index];
+                let request_started = Instant::now();
+                let Some(needs_backoff) = poll_oem_group(
+                    adapter,
+                    group,
+                    decoders,
+                    &output,
+                    &diagnostic_sink,
+                    adapter_id.as_deref(),
+                    &plan.vehicle_id,
+                    acquisition_started,
+                    &oem_status,
+                    &mut last_oem_success,
+                ) else {
+                    break;
+                };
+                oem_schedules[group_index].record_result(needs_backoff, request_started);
+                next_oem_group = (group_index + 1) % plan.groups.len();
+                prefer_oem_poll = false;
+            }
+        } else if mode01_due {
             let cycle = Instant::now();
             emit_poll(
                 DiagnosticPhase::Started,
@@ -509,30 +643,7 @@ fn run(
                 }
             }
             next_poll = Instant::now() + interval;
-        }
-        if let Some(plan) = oem_plan.as_ref()
-            && Instant::now() >= next_oem_poll
-            && !plan.groups.is_empty()
-        {
-            let group = &plan.groups[next_oem_group % plan.groups.len()];
-            let request_started = Instant::now();
-            let Some(healthy) = poll_oem_group(
-                adapter,
-                group,
-                &output,
-                &diagnostic_sink,
-                adapter_id.as_deref(),
-                &plan.vehicle_id,
-                acquisition_started,
-                &oem_status,
-                &mut last_oem_success,
-            ) else {
-                break;
-            };
-            oem_poll_interval = next_oem_poll_interval(oem_poll_interval, healthy);
-            next_oem_group = (next_oem_group + 1) % plan.groups.len();
-            next_oem_poll = request_started + oem_poll_interval;
-            continue;
+            prefer_oem_poll = true;
         }
         if let Some(command) = pending.take() {
             match command {
@@ -559,12 +670,15 @@ fn run(
                 }
             }
         } else {
-            let deadline = if profile_standby && oem_plan.is_none() {
-                Instant::now() + Duration::from_secs(60)
-            } else if oem_plan.is_some() {
-                next_poll.min(next_oem_poll)
-            } else {
-                next_poll
+            let oem_wake = oem_schedules
+                .iter()
+                .map(|schedule| schedule.next_due)
+                .min();
+            let deadline = match (profile_standby, oem_wake) {
+                (true, Some(oem_wake)) => oem_wake,
+                (true, None) => Instant::now() + Duration::from_secs(60),
+                (false, Some(oem_wake)) => next_poll.min(oem_wake),
+                (false, None) => next_poll,
             };
             match commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(command) => pending = Some(command),
@@ -619,6 +733,7 @@ fn read_profile_identity_query(
 fn poll_oem_group(
     adapter: &mut dyn HardwareAdapter,
     group: &[OemCandidateTrySpec],
+    decoders: &[CompiledOemDecoder],
     output: &SampleSender,
     diagnostic_sink: &DiagnosticSink,
     adapter_id: Option<&str>,
@@ -628,7 +743,7 @@ fn poll_oem_group(
     last_success: &mut Option<Instant>,
 ) -> Option<bool> {
     if group.is_empty() {
-        return Some(true);
+        return Some(false);
     }
     let signal_ids = group
         .iter()
@@ -651,28 +766,32 @@ fn poll_oem_group(
     let mut samples_published = 0;
     let mut failed_signals = 0;
     let mut last_error = None;
-    let mut out_of_range = false;
     let mut latency_ms = None;
     let transient;
     match result {
         Ok(base) => {
             latency_ms = Some(base.latency_ms);
-            for spec in group {
+            for (index, spec) in group.iter().enumerate() {
                 let mut candidate_result = base.clone();
                 candidate_result.candidate_id = spec.candidate.candidate_id.clone();
-                if base.outcome == crate::OemCandidateOutcome::Positive {
-                    let decoded = crate::decode_oem_candidate_payload(
-                        spec,
-                        base.responder_header.as_deref(),
-                        &base.response_payload,
-                    );
-                    candidate_result.outcome = decoded.outcome;
-                    candidate_result.responder_header = decoded.responder_header;
-                    candidate_result.response_payload = decoded.payload;
-                    candidate_result.negative_response_code = decoded.negative_response_code;
-                    candidate_result.decoded_value = decoded.decoded_value;
-                    candidate_result.decode_error = decoded.decode_error;
-                    candidate_result.error = decoded.error;
+                if index > 0 && base.outcome == crate::OemCandidateOutcome::Positive {
+                    match decoders
+                        .get(index)
+                        .ok_or_else(|| "OEM decoder for signal is missing".to_owned())
+                        .and_then(|decoder| {
+                            decode_compiled_value(decoder, &base.response_payload)
+                        }) {
+                        Ok(decoded_value) => {
+                            candidate_result.decoded_value = decoded_value;
+                            candidate_result.decode_error = None;
+                            candidate_result.error = None;
+                        }
+                        Err(error) => {
+                            candidate_result.decoded_value = None;
+                            candidate_result.decode_error = Some(error);
+                            candidate_result.error = None;
+                        }
+                    }
                 }
                 let Some(decoded) = candidate_result.decoded_value.as_ref() else {
                     last_error = Some(candidate_error(&candidate_result));
@@ -684,7 +803,6 @@ fn poll_oem_group(
                     failed_signals += 1;
                     continue;
                 };
-                out_of_range |= decoded.within_catalog_range == Some(false);
                 let wall_time_unix_ns = base
                     .started_at_unix_ms
                     .saturating_mul(1_000_000)
@@ -738,8 +856,53 @@ fn poll_oem_group(
             failed_signals = group.len() as u64;
         }
     }
+    let needs_backoff = finish_oem_poll(
+        status,
+        started,
+        OemPollCompletion {
+            request_succeeded,
+            samples_published,
+            failed_signals,
+            last_error,
+            latency_ms,
+            transient,
+        },
+        signal_ids,
+        diagnostic_sink,
+        adapter_id,
+        last_success,
+    );
+    Some(needs_backoff)
+}
+
+struct OemPollCompletion {
+    request_succeeded: bool,
+    samples_published: u64,
+    failed_signals: u64,
+    last_error: Option<String>,
+    latency_ms: Option<u64>,
+    transient: Option<bool>,
+}
+
+fn finish_oem_poll(
+    status: &Mutex<OemPollingStatus>,
+    started: Instant,
+    completion: OemPollCompletion,
+    signal_ids: Vec<String>,
+    diagnostic_sink: &DiagnosticSink,
+    adapter_id: Option<&str>,
+    last_success: &mut Option<Instant>,
+) -> bool {
+    let OemPollCompletion {
+        request_succeeded,
+        samples_published,
+        failed_signals,
+        last_error,
+        latency_ms,
+        transient,
+    } = completion;
     let completed_at = Instant::now();
-    let healthy = request_succeeded && failed_signals == 0 && !out_of_range;
+    let needs_backoff = !(request_succeeded && failed_signals == 0);
     {
         let mut snapshot = status
             .lock()
@@ -778,7 +941,220 @@ fn poll_oem_group(
         transient,
         consecutive_failures: None,
     });
-    Some(healthy)
+    needs_backoff
+}
+
+enum OemMultiPollOutcome {
+    Closed,
+    Done { needs_backoff: bool },
+    Rejected { route: Option<(String, String)> },
+}
+
+fn oem_multi_did_requires_fallback(
+    result: &Result<Vec<crate::OemCandidateTryResult>, LogNookError>,
+) -> bool {
+    match result {
+        Err(error) => {
+            error.is_signal() || error.to_string().to_ascii_lowercase().contains("multi-did")
+        }
+        Ok(results) => results.iter().any(|result| {
+            result.outcome == crate::OemCandidateOutcome::MalformedResponse
+                || matches!(result.negative_response_code, Some(0x12 | 0x13 | 0x31))
+                || result.error.as_deref().is_some_and(|error| {
+                    let error = error.to_ascii_lowercase();
+                    error.contains("multi-did")
+                        || error.contains("did order")
+                        || error.contains("trailing")
+                })
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_oem_multi_did_group(
+    adapter: &mut dyn HardwareAdapter,
+    group: &[OemCandidateTrySpec],
+    _decoders: &[CompiledOemDecoder],
+    output: &SampleSender,
+    diagnostic_sink: &DiagnosticSink,
+    adapter_id: Option<&str>,
+    vehicle_id: &str,
+    acquisition_started: Instant,
+    status: &Mutex<OemPollingStatus>,
+    last_success: &mut Option<Instant>,
+) -> OemMultiPollOutcome {
+    if group.is_empty() {
+        return OemMultiPollOutcome::Done {
+            needs_backoff: false,
+        };
+    }
+    let signal_ids = group
+        .iter()
+        .map(oem_candidate_signal_id)
+        .collect::<Vec<_>>();
+    diagnostic_sink(DiagnosticProgress {
+        adapter_id: adapter_id.map(str::to_owned),
+        operation: "acquisition".into(),
+        stage: "oem_poll".into(),
+        phase: DiagnosticPhase::Started,
+        duration_ms: None,
+        signal_ids: signal_ids.clone(),
+        detail: None,
+        transient: None,
+        consecutive_failures: None,
+    });
+    let started = Instant::now();
+    let result = adapter.execute_oem_multi_did_group(group);
+    if oem_multi_did_requires_fallback(&result) {
+        let detail = match &result {
+            Err(error) => format!(
+                "Mode 22 multi-DID request failed, retrying single DID reads: {error}"
+            ),
+            Ok(results) => results
+                .iter()
+                .map(candidate_error)
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
+        let _ = finish_oem_poll(
+            status,
+            started,
+            OemPollCompletion {
+                request_succeeded: false,
+                samples_published: 0,
+                failed_signals: group.len() as u64,
+                last_error: Some(crate::diagnostics::diagnostic_error_detail(&detail)),
+                latency_ms: None,
+                transient: Some(true),
+            },
+            signal_ids,
+            diagnostic_sink,
+            adapter_id,
+            last_success,
+        );
+        return OemMultiPollOutcome::Rejected {
+            route: oem_group_route(group),
+        };
+    }
+    let mut request_succeeded = false;
+    let mut samples_published = 0;
+    let mut failed_signals = 0;
+    let mut last_error = None;
+    let mut latency_ms = None;
+    let transient;
+    match result {
+        Ok(results) if results.len() == group.len() => {
+            latency_ms = results.first().map(|result| result.latency_ms);
+            let base_outcome = results
+                .first()
+                .map(|result| result.outcome.clone())
+                .unwrap_or(crate::OemCandidateOutcome::NoResponse);
+            for (spec, candidate_result) in group.iter().zip(results.iter()) {
+                let Some(decoded) = candidate_result.decoded_value.as_ref() else {
+                    last_error = Some(candidate_error(candidate_result));
+                    failed_signals += 1;
+                    continue;
+                };
+                let Some(value) = decoded.value.filter(|value| value.is_finite()) else {
+                    last_error = Some(candidate_error(candidate_result));
+                    failed_signals += 1;
+                    continue;
+                };
+                let wall_time_unix_ns = candidate_result
+                    .started_at_unix_ms
+                    .saturating_mul(1_000_000)
+                    .min(i64::MAX as u64) as i64;
+                let sample = Sample {
+                    elapsed_ns: acquisition_started
+                        .elapsed()
+                        .as_nanos()
+                        .min(i64::MAX as u128) as i64,
+                    wall_time_unix_ns,
+                    source_id: oem_candidate_sample_source_id(
+                        vehicle_id,
+                        &candidate_result.adapter.stable_id,
+                        spec,
+                    ),
+                    ecu_id: candidate_result.responder_header.clone(),
+                    signal_id: oem_candidate_signal_id(spec),
+                    value,
+                    unit: spec.candidate.unit.clone(),
+                    quality: if spec.local_subaru_catalog_sha256().is_some()
+                        || decoded.within_catalog_range == Some(false)
+                    {
+                        SampleQuality::Suspect
+                    } else {
+                        SampleQuality::Valid
+                    },
+                    origin: SampleOrigin::Live,
+                    raw_bytes: Some(candidate_result.response_payload.clone()),
+                };
+                if output.send_sample(sample).is_err() {
+                    return OemMultiPollOutcome::Closed;
+                }
+                samples_published += 1;
+                request_succeeded = true;
+            }
+            transient = Some(matches!(
+                base_outcome,
+                crate::OemCandidateOutcome::NoResponse
+                    | crate::OemCandidateOutcome::TemporarilyUnavailable
+                    | crate::OemCandidateOutcome::ResponsePending
+            ));
+            if !request_succeeded && last_error.is_none() {
+                last_error = results.first().map(candidate_error);
+            }
+        }
+        Ok(_) => {
+            transient = Some(false);
+            last_error = Some(
+                "Adapter returned the wrong number of Mode 22 multi-DID results".into(),
+            );
+            failed_signals = group.len() as u64;
+        }
+        Err(error) => {
+            transient = Some(error.is_transient());
+            last_error = Some(crate::diagnostics::diagnostic_error_detail(
+                &error.to_string(),
+            ));
+            failed_signals = group.len() as u64;
+        }
+    }
+    let needs_backoff = finish_oem_poll(
+        status,
+        started,
+        OemPollCompletion {
+            request_succeeded,
+            samples_published,
+            failed_signals,
+            last_error,
+            latency_ms,
+            transient,
+        },
+        signal_ids,
+        diagnostic_sink,
+        adapter_id,
+        last_success,
+    );
+    OemMultiPollOutcome::Done { needs_backoff }
+}
+
+fn split_disabled_multi_did_groups(
+    plan: &mut OemPollPlan,
+    disabled: &HashSet<(String, String)>,
+) {
+    let mut groups = Vec::with_capacity(plan.groups.len());
+    for group in std::mem::take(&mut plan.groups) {
+        let route = oem_group_route(&group);
+        if is_multi_did_group(&group)
+            && route.as_ref().is_some_and(|route| disabled.contains(route))
+        {
+            groups.extend(split_multi_did_group(&group));
+        } else {
+            groups.push(group);
+        }
+    }
+    plan.groups = groups;
 }
 
 fn oem_candidate_signal_id(spec: &OemCandidateTrySpec) -> String {
@@ -821,12 +1197,24 @@ fn oem_candidate_sample_source_id(
     }
 }
 
-fn next_oem_poll_interval(current: Duration, healthy: bool) -> Duration {
-    if healthy {
-        (current / 2).max(OEM_POLL_TARGET_INTERVAL)
-    } else {
-        current.saturating_mul(2).min(OEM_POLL_MAX_BACKOFF)
-    }
+fn compile_oem_plan_state(
+    plan: Option<&OemPollPlan>,
+    now: Instant,
+) -> (Vec<Vec<CompiledOemDecoder>>, Vec<OemGroupSchedule>) {
+    let Some(plan) = plan else {
+        return (Vec::new(), Vec::new());
+    };
+    let decoders = plan
+        .groups
+        .iter()
+        .map(|group| group.iter().map(compile_oem_decoder).collect())
+        .collect();
+    let schedules = plan
+        .groups
+        .iter()
+        .map(|_| OemGroupSchedule::new(now))
+        .collect();
+    (decoders, schedules)
 }
 
 fn candidate_error(result: &crate::OemCandidateTryResult) -> String {
@@ -840,9 +1228,7 @@ fn candidate_error(result: &crate::OemCandidateTryResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AcquisitionHandle, OEM_POLL_TARGET_INTERVAL, WorkerCommand, next_oem_poll_interval,
-    };
+    use super::{AcquisitionHandle, OEM_POLL_MIN_INTERVAL, OemGroupSchedule, WorkerCommand};
     use crate::{
         A30ReadOutcome, A30ReadTest, A30ReadTestResult, HardwareAdapter, OemCandidate,
         OemCandidateDecodedValue, OemCandidateOutcome, OemCandidateTryResult, OemCandidateTrySpec,
@@ -861,7 +1247,7 @@ mod tests {
             mpsc,
         },
         thread::{self, ThreadId},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     #[derive(Default)]
@@ -986,30 +1372,116 @@ mod tests {
     }
 
     #[test]
-    fn oem_poll_pacing_targets_twenty_hz_and_backs_off_then_recovers() {
-        let target = OEM_POLL_TARGET_INTERVAL;
-        assert_eq!(target, Duration::from_millis(50));
-        assert_eq!(next_oem_poll_interval(target, true), target);
-        assert_eq!(
-            next_oem_poll_interval(target, false),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            next_oem_poll_interval(Duration::from_millis(100), false),
-            Duration::from_millis(200)
-        );
-        assert_eq!(
-            next_oem_poll_interval(Duration::from_secs(1), false),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            next_oem_poll_interval(Duration::from_secs(1), true),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            next_oem_poll_interval(Duration::from_millis(75), true),
-            target
-        );
+    fn oem_group_schedule_backs_off_to_one_second_and_recovers() {
+        assert_eq!(OEM_POLL_MIN_INTERVAL, Duration::from_millis(5));
+        let start = Instant::now();
+        let mut schedule = OemGroupSchedule::new(start);
+        assert_eq!(schedule.next_due, start);
+        assert_eq!(schedule.backoff, OEM_POLL_MIN_INTERVAL);
+        let mut request_started = start;
+        let mut expected_backoff = 10_u64;
+        for _ in 0..8 {
+            schedule.record_result(true, request_started);
+            let expected = Duration::from_millis(expected_backoff.min(1_000));
+            assert_eq!(schedule.backoff, expected);
+            assert_eq!(schedule.next_due, request_started + expected);
+            request_started = schedule.next_due;
+            expected_backoff = (expected_backoff * 2).min(1_000);
+        }
+        assert_eq!(schedule.backoff, Duration::from_secs(1));
+        assert_eq!(schedule.consecutive_failures, 8);
+        schedule.record_result(false, request_started);
+        assert_eq!(schedule.backoff, OEM_POLL_MIN_INTERVAL);
+        assert_eq!(schedule.consecutive_failures, 0);
+        assert_eq!(schedule.next_due, request_started + OEM_POLL_MIN_INTERVAL);
+    }
+
+    #[test]
+    fn compiled_oem_decoder_matches_candidate_payload_decoder() {
+        use crate::oem_catalog::{compile_oem_decoder, decode_compiled_value};
+
+        fn decoder_candidate(
+            decoder_json: &str,
+            value_format: &str,
+            bit_offset: Option<u32>,
+            bit_length: Option<u32>,
+        ) -> OemCandidateTrySpec {
+            let mut spec = polling_candidate("decoder", 0);
+            spec.value_format = value_format.into();
+            spec.candidate.bit_offset = bit_offset;
+            spec.candidate.bit_length = bit_length;
+            spec.candidate.decoder_json = decoder_json.into();
+            spec
+        }
+
+        let cases = [
+            (
+                decoder_candidate(
+                    r#"{"bix":0,"len":16,"unit":"rpm"}"#,
+                    "uint",
+                    Some(0),
+                    Some(16),
+                ),
+                vec![0x61, 0x01, 0x1A, 0xF8],
+                Some(6_904.0),
+                None,
+            ),
+            (
+                decoder_candidate(
+                    r#"{"bix":0,"len":8,"unit":"rpm"}"#,
+                    "signed",
+                    Some(0),
+                    Some(8),
+                ),
+                vec![0x61, 0x01, 0xFF],
+                Some(-1.0),
+                None,
+            ),
+            (
+                decoder_candidate(
+                    r#"{"bix":4,"len":12,"unit":"rpm"}"#,
+                    "uint",
+                    Some(4),
+                    Some(12),
+                ),
+                vec![0x61, 0x01, 0x12, 0x34],
+                Some(564.0),
+                None,
+            ),
+            (
+                decoder_candidate(
+                    r#"{"bix":0,"len":16,"mul":25,"div":4,"add":-10,"unit":"rpm"}"#,
+                    "uint",
+                    Some(0),
+                    Some(16),
+                ),
+                vec![0x61, 0x01, 0x01, 0x00],
+                Some(1_590.0),
+                None,
+            ),
+            (
+                decoder_candidate(
+                    r#"{"bix":0,"len":8,"map":{"1":{"value":"ready"}},"unit":"rpm"}"#,
+                    "enum",
+                    Some(0),
+                    Some(8),
+                ),
+                vec![0x61, 0x01, 0x01],
+                None,
+                Some("ready"),
+            ),
+        ];
+
+        for (spec, payload, expected_value, expected_enum) in cases {
+            let compiled = compile_oem_decoder(&spec);
+            let compiled_value = decode_compiled_value(&compiled, &payload).unwrap();
+            let baseline = crate::decode_oem_candidate_payload(&spec, Some("7E8"), &payload);
+            assert_eq!(baseline.outcome, OemCandidateOutcome::Positive);
+            assert_eq!(compiled_value, baseline.decoded_value);
+            let value = compiled_value.expect("decoder produced a value");
+            assert_eq!(value.value, expected_value);
+            assert_eq!(value.enum_value.as_deref(), expected_enum);
+        }
     }
 
     #[test]
@@ -1823,5 +2295,375 @@ mod tests {
         assert!(disconnected.load(std::sync::atomic::Ordering::Acquire));
 
         acquisition.stop().unwrap();
+    }
+
+    struct ScheduledOemAdapter {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        sample_delay: Duration,
+        failing_group: Option<&'static str>,
+        out_of_range_value: bool,
+    }
+
+    impl HardwareAdapter for ScheduledOemAdapter {
+        fn validate_oem_candidate_poll(
+            &self,
+            spec: &OemCandidateTrySpec,
+        ) -> Result<(), LogNookError> {
+            crate::build_oem_candidate_command(spec).map(|_| ())
+        }
+
+        fn sample_interval(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn connect(&mut self) -> Result<ConnectionCapabilities, LogNookError> {
+            unreachable!("the acquisition worker receives an already-connected adapter")
+        }
+
+        fn read_samples(&mut self, _: &[SignalDefinition]) -> Result<Vec<Sample>, LogNookError> {
+            if !self.sample_delay.is_zero() {
+                thread::sleep(self.sample_delay);
+            }
+            self.events.lock().unwrap().push("mode01");
+            Ok(Vec::new())
+        }
+
+        fn execute_oem_poll_group(
+            &mut self,
+            group: &[OemCandidateTrySpec],
+        ) -> Result<OemCandidateTryResult, LogNookError> {
+            let spec = group.first().expect("group is non-empty");
+            let id = spec.candidate.candidate_id.as_str();
+            let event = if id.contains("group-a") {
+                "oem-a"
+            } else if id.contains("group-b") {
+                "oem-b"
+            } else {
+                "oem"
+            };
+            self.events.lock().unwrap().push(event);
+            if self.failing_group.is_some_and(|group| id.contains(group)) {
+                return Err(LogNookError::transient("OEM fixture timeout"));
+            }
+            Ok(OemCandidateTryResult {
+                candidate_id: spec.candidate.candidate_id.clone(),
+                exact_adapter_command: "fixture read".into(),
+                adapter: DeviceDescriptor {
+                    stable_id: "fixture-adapter".into(),
+                    hardware_family: "fixture".into(),
+                    firmware: None,
+                    path: None,
+                },
+                protocol: "fixture CAN".into(),
+                started_at_unix_ms: 1_000,
+                latency_ms: 12,
+                outcome: OemCandidateOutcome::Positive,
+                raw_response: "fixture response".into(),
+                responder_header: Some("7E8".into()),
+                response_payload: vec![0x61, 0x01, 0x10, 0x20],
+                negative_response_code: None,
+                decoded_value: Some(OemCandidateDecodedValue {
+                    raw_value: "16".into(),
+                    value: Some(if self.out_of_range_value { 999.0 } else { 16.0 }),
+                    enum_value: None,
+                    unit: "rpm".into(),
+                    formula: "raw".into(),
+                    within_catalog_range: Some(!self.out_of_range_value),
+                }),
+                decode_error: None,
+                error: None,
+                evidence_saved: false,
+                evidence_save_error: None,
+            })
+        }
+    }
+
+    fn start_scheduled_oem(
+        events: Arc<Mutex<Vec<&'static str>>>,
+        sample_delay: Duration,
+        failing_group: Option<&'static str>,
+        out_of_range_value: bool,
+        groups: Vec<Vec<OemCandidateTrySpec>>,
+    ) -> (AcquisitionHandle, SamplePipeline, mpsc::Receiver<EngineEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let pipeline = SamplePipeline::new(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        let acquisition = AcquisitionHandle::start(
+            Box::new(ScheduledOemAdapter {
+                events,
+                sample_delay,
+                failing_group,
+                out_of_range_value,
+            }),
+            Vec::new(),
+            pipeline.sender(),
+            Arc::new(AtomicBool::new(false)),
+            crate::diagnostics::noop_diagnostic_sink(),
+            Some("fixture-adapter".into()),
+        );
+        acquisition
+            .set_oem_poll_plan(Some(OemPollPlan {
+                vehicle_id: "scion-2014".into(),
+                groups,
+            }))
+            .unwrap();
+        (acquisition, pipeline, rx)
+    }
+
+    #[test]
+    fn failing_oem_group_backs_off_while_healthy_group_polls_fast() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (mut acquisition, _pipeline, _events) = start_scheduled_oem(
+            events.clone(),
+            Duration::ZERO,
+            Some("group-a"),
+            false,
+            vec![
+                vec![polling_candidate("group-a", 0)],
+                vec![polling_candidate("group-b", 8)],
+            ],
+        );
+        thread::sleep(Duration::from_millis(250));
+        acquisition.stop().unwrap();
+        let events = events.lock().unwrap();
+        let failed_polls = events.iter().filter(|event| **event == "oem-a").count();
+        let healthy_polls = events.iter().filter(|event| **event == "oem-b").count();
+        assert!(failed_polls >= 2, "failed group polls: {failed_polls}");
+        assert!(healthy_polls >= 10, "healthy group polls: {healthy_polls}");
+        assert!(
+            healthy_polls > failed_polls * 2,
+            "failed={failed_polls} healthy={healthy_polls}"
+        );
+    }
+
+    #[test]
+    fn out_of_range_readings_do_not_back_off_oem_polling() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (mut acquisition, _pipeline, _events) = start_scheduled_oem(
+            events.clone(),
+            Duration::ZERO,
+            None,
+            true,
+            vec![vec![polling_candidate("group-a", 0)]],
+        );
+        thread::sleep(Duration::from_millis(180));
+        let status = acquisition.oem_polling_status();
+        acquisition.stop().unwrap();
+        let polls = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == "oem-a")
+            .count();
+        assert!(polls >= 10, "out-of-range group backed off: {polls} polls");
+        assert!(status.successful_requests >= 10);
+        assert!(status.failed_signals == 0);
+    }
+
+    #[test]
+    fn mode01_and_two_oem_groups_interleave_fairly_on_self_paced_adapter() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (mut acquisition, _pipeline, _events) = start_scheduled_oem(
+            events.clone(),
+            Duration::from_millis(2),
+            None,
+            false,
+            vec![
+                vec![polling_candidate("group-a", 0)],
+                vec![polling_candidate("group-b", 8)],
+            ],
+        );
+        thread::sleep(Duration::from_millis(220));
+        acquisition.stop().unwrap();
+        let events = events.lock().unwrap();
+        let mode01 = events.iter().filter(|event| **event == "mode01").count();
+        let group_a = events.iter().filter(|event| **event == "oem-a").count();
+        let group_b = events.iter().filter(|event| **event == "oem-b").count();
+        assert!(mode01 >= 5, "mode01={mode01}");
+        assert!(group_a >= 3, "group_a={group_a}");
+        assert!(group_b >= 3, "group_b={group_b}");
+    }
+
+    fn mode22_polling_candidate(candidate_id: &str, did: &str) -> OemCandidateTrySpec {
+        let mut spec = polling_candidate(candidate_id, 0);
+        spec.candidate.service = "22".into();
+        spec.candidate.identifier = did.into();
+        spec.candidate.signal_source_id = format!("fixture-22-{did}");
+        spec.candidate.decoder_json = r#"{"bix":0,"len":8,"unit":"rpm"}"#.into();
+        spec
+    }
+
+    struct MultiDidFallbackAdapter {
+        batch_calls: Arc<AtomicUsize>,
+        single_groups: Arc<Mutex<Vec<Vec<String>>>>,
+        disconnected: Arc<AtomicBool>,
+    }
+
+    impl HardwareAdapter for MultiDidFallbackAdapter {
+        fn validate_oem_candidate_poll(
+            &self,
+            spec: &OemCandidateTrySpec,
+        ) -> Result<(), LogNookError> {
+            crate::build_oem_candidate_command(spec).map(|_| ())
+        }
+
+        fn sample_interval(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn connect(&mut self) -> Result<ConnectionCapabilities, LogNookError> {
+            unreachable!("the acquisition worker receives an already-connected adapter")
+        }
+
+        fn read_samples(&mut self, _: &[SignalDefinition]) -> Result<Vec<Sample>, LogNookError> {
+            Ok(Vec::new())
+        }
+
+        fn execute_oem_multi_did_group(
+            &mut self,
+            group: &[OemCandidateTrySpec],
+        ) -> Result<Vec<OemCandidateTryResult>, LogNookError> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(group
+                .iter()
+                .map(|spec| OemCandidateTryResult {
+                    candidate_id: spec.candidate.candidate_id.clone(),
+                    exact_adapter_command: "fixture batch".into(),
+                    adapter: DeviceDescriptor {
+                        stable_id: "fixture-adapter".into(),
+                        hardware_family: "fixture".into(),
+                        firmware: None,
+                        path: None,
+                    },
+                    protocol: "fixture CAN".into(),
+                    started_at_unix_ms: 1_000,
+                    latency_ms: 5,
+                    outcome: OemCandidateOutcome::NegativeResponse,
+                    raw_response: "fixture 7F 22 13".into(),
+                    responder_header: Some("7E8".into()),
+                    response_payload: vec![0x7F, 0x22, 0x13],
+                    negative_response_code: Some(0x13),
+                    decoded_value: None,
+                    decode_error: None,
+                    error: Some("ECU returned NRC 0x13".into()),
+                    evidence_saved: false,
+                    evidence_save_error: None,
+                })
+                .collect())
+        }
+
+        fn execute_oem_poll_group(
+            &mut self,
+            group: &[OemCandidateTrySpec],
+        ) -> Result<OemCandidateTryResult, LogNookError> {
+            self.single_groups.lock().unwrap().push(
+                group
+                    .iter()
+                    .map(|spec| spec.candidate.identifier.clone())
+                    .collect(),
+            );
+            let spec = group.first().expect("group is non-empty");
+            let did = u16::from_str_radix(&spec.candidate.identifier, 16).unwrap();
+            let (value, raw) = match did {
+                0xF40C => (16.0, 0x10),
+                0xF40D => (32.0, 0x20),
+                0xF405 => (48.0, 0x30),
+                _ => (0.0, 0),
+            };
+            Ok(OemCandidateTryResult {
+                candidate_id: spec.candidate.candidate_id.clone(),
+                exact_adapter_command: "fixture read".into(),
+                adapter: DeviceDescriptor {
+                    stable_id: "fixture-adapter".into(),
+                    hardware_family: "fixture".into(),
+                    firmware: None,
+                    path: None,
+                },
+                protocol: "fixture CAN".into(),
+                started_at_unix_ms: 1_000,
+                latency_ms: 12,
+                outcome: OemCandidateOutcome::Positive,
+                raw_response: "fixture response".into(),
+                responder_header: Some("7E8".into()),
+                response_payload: vec![0x62, (did >> 8) as u8, did as u8, raw],
+                negative_response_code: None,
+                decoded_value: Some(OemCandidateDecodedValue {
+                    raw_value: raw.to_string(),
+                    value: Some(value),
+                    enum_value: None,
+                    unit: "rpm".into(),
+                    formula: "raw".into(),
+                    within_catalog_range: Some(true),
+                }),
+                decode_error: None,
+                error: None,
+                evidence_saved: false,
+                evidence_save_error: None,
+            })
+        }
+
+        fn disconnect(&mut self) {
+            self.disconnected.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn mode22_multi_did_batch_rejection_splits_groups_without_disconnect() {
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let single_groups = Arc::new(Mutex::new(Vec::new()));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let (events, event_rx) = mpsc::channel();
+        let pipeline = SamplePipeline::new(Arc::new(move |event| {
+            let _ = events.send(event);
+        }));
+        let mut acquisition = AcquisitionHandle::start(
+            Box::new(MultiDidFallbackAdapter {
+                batch_calls: batch_calls.clone(),
+                single_groups: single_groups.clone(),
+                disconnected: disconnected.clone(),
+            }),
+            Vec::new(),
+            pipeline.sender(),
+            Arc::new(AtomicBool::new(false)),
+            crate::diagnostics::noop_diagnostic_sink(),
+            Some("fixture-adapter".into()),
+        );
+        acquisition
+            .set_oem_poll_plan(Some(OemPollPlan {
+                vehicle_id: "scion-2014".into(),
+                groups: vec![vec![
+                    mode22_polling_candidate("multi-a", "F40C"),
+                    mode22_polling_candidate("multi-b", "F40D"),
+                    mode22_polling_candidate("multi-c", "F405"),
+                ]],
+            }))
+            .unwrap();
+        let mut samples = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while samples.len() < 3 && Instant::now() < deadline {
+            if let Ok(EngineEvent::Sample(sample)) =
+                event_rx.recv_timeout(Duration::from_millis(100))
+            {
+                samples.push(sample);
+            }
+        }
+        assert_eq!(samples.len(), 3, "samples: {samples:?}");
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        let groups = single_groups.lock().unwrap().clone();
+        assert!(groups.len() >= 3);
+        assert!(groups.iter().all(|group| group.len() == 1));
+        for did in ["F40C", "F40D", "F405"] {
+            assert!(groups.iter().any(|group| group == &vec![did.to_string()]));
+        }
+        let mut values = samples
+            .iter()
+            .map(|sample| sample.value)
+            .collect::<Vec<_>>();
+        values.sort_by(f64::total_cmp);
+        assert_eq!(values, [16.0, 32.0, 48.0]);
+        assert!(!disconnected.load(Ordering::Acquire));
+        acquisition.stop().unwrap();
+        assert!(disconnected.load(Ordering::Acquire));
     }
 }

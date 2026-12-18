@@ -6,19 +6,20 @@ use crate::{
     CanDeviceSelection, CanDirection, CanFrame, CanTransport, CanTransportEvent,
     ConnectionCapabilities, DeviceDescriptor, DiagnosticSink, HardwareAdapter, LogNookError,
     Sample, SampleOrigin, SampleQuality, SignalDefinition,
-    adapter::collect_samples_independently,
     communication_trace::CommunicationSink,
     diagnostics::{diagnostic_stage, noop_diagnostic_sink},
-    obdlink_sx_protocol::{decode_signal, parse_mode01_payload, parse_supported_pid_payload},
-    standard_obd_signals,
+    obdlink_sx_protocol::{
+        decode_signal, mode01_pid_data_width, parse_mode01_payload, parse_supported_pid_payload,
+    },
+    simulator::standard_obd_signals_ref,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const CAN_OBD_BITRATE: u32 = 500_000;
@@ -26,10 +27,19 @@ const FUNCTIONAL_REQUEST_ID: u32 = 0x7DF;
 const FIRST_RESPONSE_ID: u32 = 0x7E8;
 const LAST_RESPONSE_ID: u32 = 0x7EF;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+const LIVE_MODE01_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_MODE01_PIDS_PER_GROUP: usize = 6;
 const MAX_OBD_RESPONSE_FRAMES: usize = 32;
 const MAX_DIAGNOSTIC_RESPONSE_BYTES: usize = 1024;
 const MAX_DIAGNOSTIC_RESPONSE_FRAMES: usize = 150;
-const EMPTY_CYCLE_BACKOFF: Duration = Duration::from_millis(250);
+const EMPTY_CYCLE_BACKOFF: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultiPidSupport {
+    Unknown,
+    Supported,
+    Unsupported,
+}
 
 pub struct CanObdAdapter {
     selection: CanDeviceSelection,
@@ -37,6 +47,7 @@ pub struct CanObdAdapter {
     source_id: Option<String>,
     response_id: Option<u32>,
     supported_pids: Vec<u8>,
+    mode01_multi_pid: MultiPidSupport,
     started: Option<Instant>,
     diagnostic_sink: DiagnosticSink,
     communication_sink: Option<CommunicationSink>,
@@ -55,6 +66,7 @@ impl CanObdAdapter {
             source_id: None,
             response_id: None,
             supported_pids: Vec::new(),
+            mode01_multi_pid: MultiPidSupport::Unknown,
             started: None,
             diagnostic_sink: noop_diagnostic_sink(),
             communication_sink: None,
@@ -75,6 +87,7 @@ impl CanObdAdapter {
             source_id: Some(source_id),
             response_id: None,
             supported_pids: Vec::new(),
+            mode01_multi_pid: MultiPidSupport::Unknown,
             started: None,
             diagnostic_sink: noop_diagnostic_sink(),
             communication_sink: None,
@@ -208,6 +221,7 @@ impl CanObdAdapter {
         request_id: u32,
         pid: u8,
         expected_response_id: Option<u32>,
+        timeout: Duration,
     ) -> Result<Vec<CanFrame>, LogNookError> {
         self.ensure_not_cancelled()?;
         let frame = CanFrame {
@@ -224,7 +238,57 @@ impl CanObdAdapter {
             .ok_or_else(|| LogNookError::new("Candlelight transport is not open"))?
             .transmit(&frame)
             .map_err(|error| LogNookError::new(error.to_string()))?;
-        self.receive_obd_frames(RESPONSE_TIMEOUT, pid, expected_response_id)
+        self.receive_obd_frames(timeout, pid, expected_response_id)
+    }
+
+    fn request_mode01_group(
+        &mut self,
+        request_id: u32,
+        pids: &[u8],
+        response_id: u32,
+    ) -> Result<Vec<u8>, LogNookError> {
+        self.ensure_not_cancelled()?;
+        if pids.is_empty() || pids.len() > MAX_MODE01_PIDS_PER_GROUP {
+            return Err(LogNookError::new(
+                "Mode 01 group request must contain 1-6 PIDs",
+            ));
+        }
+        let mut data = vec![0u8; 8];
+        data[0] = (1 + pids.len()) as u8;
+        data[1] = 0x01;
+        data[2..2 + pids.len()].copy_from_slice(pids);
+        let frame = CanFrame {
+            elapsed_ns: 0,
+            wall_time_unix_ns: 0,
+            can_id: request_id,
+            extended: false,
+            direction: CanDirection::Tx,
+            data,
+            flags: 0,
+        };
+        self.transport
+            .as_mut()
+            .ok_or_else(|| LogNookError::new("Candlelight transport is not open"))?
+            .transmit(&frame)
+            .map_err(|error| LogNookError::new(error.to_string()))?;
+        let responses = self.receive_routed_payloads(
+            0x01,
+            &pids[..1],
+            LIVE_MODE01_TIMEOUT.as_millis() as u64,
+            request_id,
+            response_id,
+        )?;
+        let Some((_frames, payload, truncated)) = responses.into_iter().last() else {
+            return Err(LogNookError::signal(
+                "No ECU response before the Mode 01 timeout",
+            ));
+        };
+        if truncated {
+            return Err(LogNookError::signal(
+                "ECU returned an incomplete ISO-TP Mode 01 response",
+            ));
+        }
+        Ok(payload)
     }
 
     fn decode_support_page(
@@ -239,7 +303,8 @@ impl CanObdAdapter {
     }
 
     fn discover_supported_pids(&mut self) -> Result<(), LogNookError> {
-        let first_page = self.request_mode01(FUNCTIONAL_REQUEST_ID, 0x00, None)?;
+        let first_page =
+            self.request_mode01(FUNCTIONAL_REQUEST_ID, 0x00, None, RESPONSE_TIMEOUT)?;
         let responders = first_page
             .iter()
             .map(|frame| frame.can_id)
@@ -270,7 +335,12 @@ impl CanObdAdapter {
             let request_id = response_id.checked_sub(8).ok_or_else(|| {
                 LogNookError::new("ECU response ID has no standard OBD request route")
             })?;
-            let frames = self.request_mode01(request_id, range_start, Some(response_id))?;
+            let frames = self.request_mode01(
+                request_id,
+                range_start,
+                Some(response_id),
+                RESPONSE_TIMEOUT,
+            )?;
             let frame = unique_physical_response(frames, response_id)?;
             let (page, continuation) = Self::decode_support_page(&frame, range_start)?;
             supported_pids.extend(page);
@@ -283,7 +353,7 @@ impl CanObdAdapter {
         supported_pids.sort_unstable();
         supported_pids.dedup();
         self.supported_pids = supported_pids;
-        if !standard_obd_signals()
+        if !standard_obd_signals_ref()
             .iter()
             .any(|signal| self.supported_pids.contains(&signal.pid))
         {
@@ -617,9 +687,10 @@ impl CanObdAdapter {
             || self.discover_supported_pids(),
         )?;
         self.started = Some(Instant::now());
-        let supported_signals = standard_obd_signals()
-            .into_iter()
+        let supported_signals = standard_obd_signals_ref()
+            .iter()
             .filter(|signal| self.supported_pids.contains(&signal.pid))
+            .cloned()
             .collect();
         Ok(ConnectionCapabilities {
             device,
@@ -642,8 +713,99 @@ impl CanObdAdapter {
         let request_id = response_id.checked_sub(8).ok_or_else(|| {
             LogNookError::new("ECU response ID has no standard OBD request route")
         })?;
-        let frames = self.request_mode01(request_id, pid, Some(response_id))?;
+        let frames = self.request_mode01(request_id, pid, Some(response_id), LIVE_MODE01_TIMEOUT)?;
         unique_physical_response(frames, response_id)
+    }
+
+    fn read_single_pid_samples(
+        &mut self,
+        pid: u8,
+        signals: &[SignalDefinition],
+        catalog: &[SignalDefinition],
+        source_id: &str,
+    ) -> Result<Vec<Sample>, LogNookError> {
+        let frame = self.read_pid(pid)?;
+        let payload = single_frame_payload(&frame).map_err(LogNookError::signal)?;
+        let ecu_id = format!("{:03X}", frame.can_id);
+        let response =
+            parse_mode01_payload(ecu_id.clone(), &payload, pid).map_err(LogNookError::signal)?;
+        let mut samples = Vec::new();
+        for signal in signals.iter().filter(|signal| signal.pid == pid) {
+            let canonical = catalog
+                .iter()
+                .find(|known| known.id == signal.id)
+                .expect("signal was validated against generic Mode 01 catalog");
+            let value = decode_signal(canonical, &response).map_err(LogNookError::signal)?;
+            samples.push(Sample {
+                elapsed_ns: frame.elapsed_ns,
+                wall_time_unix_ns: frame.wall_time_unix_ns,
+                source_id: source_id.to_owned(),
+                ecu_id: Some(ecu_id.clone()),
+                signal_id: canonical.id.clone(),
+                value,
+                unit: canonical.unit.clone(),
+                quality: SampleQuality::Valid,
+                origin: SampleOrigin::Live,
+                raw_bytes: Some(frame.data.clone()),
+            });
+        }
+        Ok(samples)
+    }
+
+    fn read_multi_pid_group(
+        &mut self,
+        pids: &[u8],
+        signals: &[SignalDefinition],
+        catalog: &[SignalDefinition],
+        source_id: &str,
+    ) -> Result<Vec<Sample>, LogNookError> {
+        let response_id = self
+            .response_id
+            .ok_or_else(|| LogNookError::new("CAN OBD ECU identity is unavailable"))?;
+        let request_id = response_id.checked_sub(8).ok_or_else(|| {
+            LogNookError::new("ECU response ID has no standard OBD request route")
+        })?;
+        let started = Instant::now();
+        let payload = self.request_mode01_group(request_id, pids, response_id)?;
+        let decoded = decode_mode01_group_payload(&payload, pids).map_err(LogNookError::signal)?;
+        let ecu_id = format!("{response_id:03X}");
+        let elapsed_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+        let wall_time_unix_ns = now_unix_ns();
+        let mut samples = Vec::new();
+        for (pid, canonical_payload) in decoded {
+            let response = parse_mode01_payload(ecu_id.clone(), &canonical_payload, pid)
+                .map_err(LogNookError::signal)?;
+            let mut pid_samples = Vec::new();
+            let mut pid_valid = true;
+            for signal in signals.iter().filter(|signal| signal.pid == pid) {
+                let canonical = catalog
+                    .iter()
+                    .find(|known| known.id == signal.id)
+                    .expect("signal was validated against generic Mode 01 catalog");
+                match decode_signal(canonical, &response) {
+                    Ok(value) => pid_samples.push(Sample {
+                        elapsed_ns,
+                        wall_time_unix_ns,
+                        source_id: source_id.to_owned(),
+                        ecu_id: Some(ecu_id.clone()),
+                        signal_id: canonical.id.clone(),
+                        value,
+                        unit: canonical.unit.clone(),
+                        quality: SampleQuality::Valid,
+                        origin: SampleOrigin::Live,
+                        raw_bytes: Some(payload.clone()),
+                    }),
+                    Err(_) => {
+                        pid_valid = false;
+                        break;
+                    }
+                }
+            }
+            if pid_valid {
+                samples.append(&mut pid_samples);
+            }
+        }
+        Ok(samples)
     }
 
     #[cfg(test)]
@@ -854,6 +1016,13 @@ impl HardwareAdapter for CanObdAdapter {
             .map(crate::ResearchTestResult::Diagnostic)
     }
 
+    fn execute_oem_multi_did_group(
+        &mut self,
+        specs: &[crate::OemCandidateTrySpec],
+    ) -> Result<Vec<crate::OemCandidateTryResult>, LogNookError> {
+        self.read_oem_multi_did_group(specs)
+    }
+
     fn clear_vehicle_dtcs(&mut self) -> Result<Vec<crate::DiagnosticRead>, LogNookError> {
         self.read_vehicle_diagnostic(crate::DiagnosticQueryRequest::clear_dtcs())
             .map(|report| report.reads)
@@ -874,7 +1043,7 @@ impl HardwareAdapter for CanObdAdapter {
         if self.started.is_none() {
             return Err(LogNookError::new("CAN OBD adapter is not connected"));
         }
-        let catalog = standard_obd_signals();
+        let catalog = standard_obd_signals_ref();
         for signal in signals {
             if signal.service != 0x01
                 || !self.supported_pids.contains(&signal.pid)
@@ -897,13 +1066,6 @@ impl HardwareAdapter for CanObdAdapter {
             .map(|signal| signal.pid)
             .filter(|pid| requested_pids.insert(*pid))
             .collect::<Vec<_>>();
-        let signal_ids_by_pid = |pid: u8| {
-            signals
-                .iter()
-                .filter(|signal| signal.pid == pid)
-                .map(|signal| signal.id.clone())
-                .collect::<Vec<_>>()
-        };
         let sink = self.diagnostic_sink.clone();
         let source_id = self
             .source_id
@@ -915,44 +1077,75 @@ impl HardwareAdapter for CanObdAdapter {
                     .map(|channel| format!("{source_id}:channel:{channel}:obd"))
             })
             .ok_or_else(|| LogNookError::new("Candlelight source identity is unavailable"))?;
-        let samples = collect_samples_independently(&pids, |pid| {
-            diagnostic_stage(
+        let mut groups = if self.mode01_multi_pid == MultiPidSupport::Unsupported {
+            pids.iter().map(|pid| vec![*pid]).collect::<Vec<_>>()
+        } else {
+            build_mode01_groups(&pids)
+        };
+        let mut samples = Vec::new();
+        let mut index = 0;
+        while index < groups.len() {
+            let group = groups[index].clone();
+            let signal_ids = groups[index]
+                .iter()
+                .flat_map(|pid| {
+                    signals
+                        .iter()
+                        .filter(move |signal| signal.pid == *pid)
+                        .map(|signal| signal.id.clone())
+                })
+                .collect::<Vec<_>>();
+            if group.len() == 1 {
+                let pid = group[0];
+                let result = diagnostic_stage(
+                    &sink,
+                    Some(source_id.clone()),
+                    "acquisition",
+                    "pid_read",
+                    signal_ids,
+                    || self.read_single_pid_samples(pid, signals, catalog, &source_id),
+                );
+                match result {
+                    Ok(mut pid_samples) => samples.append(&mut pid_samples),
+                    Err(error) if error.is_signal() => {}
+                    Err(error) => return Err(error),
+                }
+                index += 1;
+                continue;
+            }
+            let result = diagnostic_stage(
                 &sink,
                 Some(source_id.clone()),
                 "acquisition",
                 "pid_read",
-                signal_ids_by_pid(*pid),
-                || {
-                    let frame = self.read_pid(*pid)?;
-                    let payload = single_frame_payload(&frame).map_err(LogNookError::signal)?;
-                    let ecu_id = format!("{:03X}", frame.can_id);
-                    let response = parse_mode01_payload(ecu_id.clone(), &payload, *pid)
-                        .map_err(LogNookError::signal)?;
-                    let mut samples = Vec::new();
-                    for signal in signals.iter().filter(|signal| signal.pid == *pid) {
-                        let canonical = catalog
-                            .iter()
-                            .find(|known| known.id == signal.id)
-                            .expect("signal was validated against generic Mode 01 catalog");
-                        let value =
-                            decode_signal(canonical, &response).map_err(LogNookError::signal)?;
-                        samples.push(Sample {
-                            elapsed_ns: frame.elapsed_ns,
-                            wall_time_unix_ns: frame.wall_time_unix_ns,
-                            source_id: source_id.clone(),
-                            ecu_id: Some(ecu_id.clone()),
-                            signal_id: canonical.id.clone(),
-                            value,
-                            unit: canonical.unit.clone(),
-                            quality: SampleQuality::Valid,
-                            origin: SampleOrigin::Live,
-                            raw_bytes: Some(frame.data.clone()),
-                        });
+                signal_ids,
+                || self.read_multi_pid_group(&group, signals, catalog, &source_id),
+            );
+            match result {
+                Ok(mut group_samples) => {
+                    if self.mode01_multi_pid == MultiPidSupport::Unknown {
+                        self.mode01_multi_pid = MultiPidSupport::Supported;
                     }
-                    Ok(samples)
-                },
-            )
-        })?;
+                    samples.append(&mut group_samples);
+                    index += 1;
+                }
+                Err(error)
+                    if error.is_signal() && self.mode01_multi_pid == MultiPidSupport::Unknown =>
+                {
+                    self.mode01_multi_pid = MultiPidSupport::Unsupported;
+                    groups = groups[index..]
+                        .iter()
+                        .flat_map(|current| current.iter().map(|pid| vec![*pid]))
+                        .collect();
+                    index = 0;
+                }
+                Err(error) if error.is_signal() => {
+                    groups.splice(index + 1..index + 1, group[1..].iter().map(|pid| vec![*pid]));
+                    groups[index] = vec![group[0]];
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if !signals.is_empty() && samples.is_empty() {
             std::thread::sleep(EMPTY_CYCLE_BACKOFF);
         }
@@ -971,13 +1164,85 @@ impl HardwareAdapter for CanObdAdapter {
         self.source_id = None;
         self.response_id = None;
         self.supported_pids.clear();
+        self.mode01_multi_pid = MultiPidSupport::Unknown;
         self.started = None;
     }
 }
 
+fn build_mode01_groups(pids: &[u8]) -> Vec<Vec<u8>> {
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    for &pid in pids {
+        if mode01_pid_data_width(pid).is_none() {
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+            groups.push(vec![pid]);
+            continue;
+        }
+        if current.len() == MAX_MODE01_PIDS_PER_GROUP {
+            groups.push(std::mem::take(&mut current));
+        }
+        current.push(pid);
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+fn decode_mode01_group_payload(
+    payload: &[u8],
+    requested_pids: &[u8],
+) -> Result<Vec<(u8, Vec<u8>)>, String> {
+    if payload.first() == Some(&0x7F) {
+        let nrc = payload.get(2).copied().unwrap_or(0);
+        return Err(format!(
+            "ECU returned a negative response to Mode 01 group request: NRC 0x{nrc:02X}"
+        ));
+    }
+    if payload.first() != Some(&0x41) {
+        return Err("Mode 01 group response must start with service 0x41".into());
+    }
+    let mut found = HashMap::new();
+    let mut offset = 1;
+    while offset < payload.len() {
+        let pid = payload[offset];
+        let width = mode01_pid_data_width(pid)
+            .ok_or_else(|| format!("Unknown Mode 01 PID {pid:02X} in combined response"))?;
+        let start = offset + 1;
+        let end = start + width;
+        if end > payload.len() {
+            return Err(format!("Mode 01 PID {pid:02X} response is truncated"));
+        }
+        if requested_pids.contains(&pid) {
+            let mut canonical = vec![0x41, pid];
+            canonical.extend_from_slice(&payload[start..end]);
+            found.insert(pid, canonical);
+        }
+        offset = end;
+    }
+    let mut responses = Vec::with_capacity(requested_pids.len());
+    for &pid in requested_pids {
+        let canonical = found
+            .remove(&pid)
+            .ok_or_else(|| format!("Mode 01 group response omitted PID {pid:02X}"))?;
+        responses.push((pid, canonical));
+    }
+    Ok(responses)
+}
+
+fn now_unix_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(i64::MAX as u128) as i64
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CanObdAdapter, hex_bytes};
+    use super::{CanObdAdapter, MultiPidSupport, hex_bytes};
     use crate::{
         CanDirection, CanFrame, CanTransport, CanTransportError, CanTransportEvent,
         HardwareAdapter, SignalDefinition, standard_obd_signals,
@@ -1763,5 +2028,136 @@ mod tests {
         );
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(csv_path);
+    }
+
+    #[test]
+    fn multi_pid_mode01_uses_isotp_flow_control_and_emits_all_requested_samples() {
+        let (mut adapter, state) = adapter_with_page00(&[0x06, 0x41, 0x00, 0x08, 0x38, 0, 0]);
+        adapter.connect().unwrap();
+        let signals = [
+            "engine_rpm",
+            "vehicle_speed",
+            "intake_manifold_pressure",
+            "coolant_temp",
+        ]
+        .into_iter()
+        .map(|id| {
+            standard_obd_signals()
+                .into_iter()
+                .find(|signal| signal.id == id)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+        {
+            let mut state = state.lock().unwrap();
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x10, 0x0A, 0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x40],
+            )]));
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x21, 0x0B, 0x64, 0x05, 0x50, 0, 0, 0],
+            )]));
+        }
+
+        let samples = adapter.read_samples(&signals).unwrap();
+
+        assert_eq!(samples.len(), 4);
+        let values = samples
+            .iter()
+            .map(|sample| (sample.signal_id.as_str(), sample.value))
+            .collect::<Vec<_>>();
+        assert!(values.contains(&("engine_rpm", 1726.0)));
+        assert!(values.contains(&("vehicle_speed", 64.0)));
+        assert!(values.contains(&("intake_manifold_pressure", 100.0)));
+        assert!(values.contains(&("coolant_temp", 40.0)));
+        for sample in &samples {
+            assert_eq!(sample.ecu_id.as_deref(), Some("7E8"));
+            assert!(
+                sample
+                    .raw_bytes
+                    .as_ref()
+                    .is_some_and(|bytes| !bytes.is_empty())
+            );
+        }
+        assert_eq!(adapter.mode01_multi_pid, MultiPidSupport::Supported);
+        let requests = request_ids(&state);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1],
+            (0x7E0, vec![5, 0x01, 0x0C, 0x0D, 0x0B, 0x05, 0, 0])
+        );
+        assert_eq!(requests[2], (0x7E0, vec![0x30, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn multi_pid_probe_rejection_falls_back_to_single_pid_reads_without_disconnect() {
+        let (mut adapter, state) = adapter_with_page00(&[0x06, 0x41, 0x00, 0x00, 0x18, 0, 0]);
+        adapter.connect().unwrap();
+        let signals = ["engine_rpm", "vehicle_speed"]
+            .into_iter()
+            .map(|id| {
+                standard_obd_signals()
+                    .into_iter()
+                    .find(|signal| signal.id == id)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        {
+            let mut state = state.lock().unwrap();
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x03, 0x7F, 0x01, 0x12, 0, 0, 0, 0],
+            )]));
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x04, 0x41, 0x0C, 0x1A, 0xF8, 0, 0, 0],
+            )]));
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x03, 0x41, 0x0D, 0x40, 0, 0, 0, 0],
+            )]));
+        }
+
+        let samples = adapter.read_samples(&signals).unwrap();
+
+        assert_eq!(samples.len(), 2);
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.signal_id == "engine_rpm" && sample.value == 1726.0)
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.signal_id == "vehicle_speed" && sample.value == 64.0)
+        );
+        assert_eq!(adapter.mode01_multi_pid, MultiPidSupport::Unsupported);
+        let requests = request_ids(&state);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[1],
+            (0x7E0, vec![3, 0x01, 0x0C, 0x0D, 0, 0, 0, 0])
+        );
+        assert_eq!(requests[2], (0x7E0, vec![2, 0x01, 0x0C, 0, 0, 0, 0, 0]));
+        assert_eq!(requests[3], (0x7E0, vec![2, 0x01, 0x0D, 0, 0, 0, 0, 0]));
+
+        {
+            let mut state = state.lock().unwrap();
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x04, 0x41, 0x0C, 0x1A, 0xF8, 0, 0, 0],
+            )]));
+            state.responses.push_back(VecDeque::from([rx(
+                0x7E8,
+                &[0x03, 0x41, 0x0D, 0x40, 0, 0, 0, 0],
+            )]));
+        }
+        let samples = adapter.read_samples(&signals).unwrap();
+        assert_eq!(samples.len(), 2);
+        let requests = request_ids(&state);
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[4], (0x7E0, vec![2, 0x01, 0x0C, 0, 0, 0, 0, 0]));
+        assert_eq!(requests[5], (0x7E0, vec![2, 0x01, 0x0D, 0, 0, 0, 0, 0]));
     }
 }

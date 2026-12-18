@@ -21,8 +21,10 @@ use std::{
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(1);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+const MEDG_SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(3);
+const OEM_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(4);
 const SUBARU_SSM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct WorkerClient {
@@ -98,14 +100,40 @@ impl WorkerClient {
     }
 }
 
+fn request_timeout(request: &WorkerRequest) -> Duration {
+    match request {
+        WorkerRequest::DiscoverMode01 => DISCOVERY_TIMEOUT,
+        WorkerRequest::ReadMode01Batch { groups } => {
+            Duration::from_millis(1_000 + 250 * groups.len() as u64).min(Duration::from_secs(5))
+        }
+        WorkerRequest::Identify { .. }
+        | WorkerRequest::Connect { .. }
+        | WorkerRequest::ConnectSubaruSsm { .. } => SETUP_TIMEOUT,
+        WorkerRequest::ConnectMedg981 { .. } => MEDG_SETUP_TIMEOUT,
+        WorkerRequest::ReadSubaruSsmAddresses { .. } => SUBARU_SSM_TIMEOUT,
+        WorkerRequest::ReadMode09 { .. } | WorkerRequest::ReadMode06 { .. } => IDENTITY_TIMEOUT,
+        WorkerRequest::ReadStandardDtc { .. } => IDENTITY_TIMEOUT,
+        WorkerRequest::ReadOemCandidate { .. } | WorkerRequest::ReadSubaruCandidate { .. } => {
+            OEM_CANDIDATE_TIMEOUT
+        }
+        _ => SHORT_TIMEOUT,
+    }
+}
+
 fn worker_timeout_message(request: &WorkerRequest, timeout: Duration) -> String {
     let stage = match request {
         WorkerRequest::ListProviders => "provider discovery".to_owned(),
         WorkerRequest::Identify { .. } => "adapter identification".to_owned(),
         WorkerRequest::Connect { .. } => "J2534 channel setup".to_owned(),
         WorkerRequest::ConnectSubaruSsm { .. } => "Subaru SSM K-Line setup".to_owned(),
+        WorkerRequest::ConnectMedg981 { .. } => "MEDG9.8.1 strategy verification and setup".to_owned(),
+        WorkerRequest::ReadMedg981 { item } => format!("MEDG9.8.1 {item:?} read"),
+        WorkerRequest::DrainMedg981 { .. } => "MEDG9.8.1 raw CAN drain".to_owned(),
         WorkerRequest::DiscoverMode01 => "Mode 01 PID discovery".to_owned(),
         WorkerRequest::ReadMode01 { pid } => format!("Mode 01 PID {pid:02X} read"),
+        WorkerRequest::ReadMode01Batch { groups } => {
+            format!("Mode 01 PID batch read ({} groups)", groups.len())
+        }
         WorkerRequest::ReadMode09 { pid } => format!("Mode 09 PID {pid:02X} identity read"),
         WorkerRequest::ReadMode06 { test_id } => format!("Mode 06 test {test_id:02X} read"),
         WorkerRequest::ReadStandardDtc { service } => {
@@ -148,16 +176,7 @@ impl WorkerSession for WorkerClient {
         request: WorkerRequest,
         sink: &DiagnosticSink,
     ) -> Result<WorkerResponse, LogNookError> {
-        let timeout = match &request {
-            WorkerRequest::DiscoverMode01 => DISCOVERY_TIMEOUT,
-            WorkerRequest::Identify { .. }
-            | WorkerRequest::Connect { .. }
-            | WorkerRequest::ConnectSubaruSsm { .. } => SETUP_TIMEOUT,
-            WorkerRequest::ReadSubaruSsmAddresses { .. } => SUBARU_SSM_TIMEOUT,
-            WorkerRequest::ReadMode09 { .. } | WorkerRequest::ReadMode06 { .. } => IDENTITY_TIMEOUT,
-            WorkerRequest::ReadStandardDtc { .. } => IDENTITY_TIMEOUT,
-            _ => SHORT_TIMEOUT,
-        };
+        let timeout = request_timeout(&request);
         self.request_with_timeout_and_progress(request, timeout, sink)
     }
     fn set_communication_sink(&mut self, sink: CommunicationSink) {
@@ -325,7 +344,8 @@ impl WorkerClient {
                         WorkerRequest::Identify { provider_id } => {
                             ("identify", Some(provider_id.clone()))
                         }
-                        WorkerRequest::Connect { provider_id } => {
+                        WorkerRequest::Connect { provider_id }
+                        | WorkerRequest::ConnectMedg981 { provider_id, .. } => {
                             ("connect", Some(provider_id.clone()))
                         }
                         WorkerRequest::Disconnect => ("disconnect", None),
@@ -382,10 +402,14 @@ fn worker_adapter_id(request: &WorkerRequest) -> String {
     match request {
         WorkerRequest::Identify { provider_id }
         | WorkerRequest::Connect { provider_id }
-        | WorkerRequest::ConnectSubaruSsm { provider_id } => provider_id.clone(),
+        | WorkerRequest::ConnectSubaruSsm { provider_id }
+        | WorkerRequest::ConnectMedg981 { provider_id, .. } => provider_id.clone(),
         WorkerRequest::ListProviders => "openport2:provider-discovery".into(),
         WorkerRequest::DiscoverMode01
+        | WorkerRequest::ReadMedg981 { .. }
+        | WorkerRequest::DrainMedg981 { .. }
         | WorkerRequest::ReadMode01 { .. }
+        | WorkerRequest::ReadMode01Batch { .. }
         | WorkerRequest::ReadMode09 { .. }
         | WorkerRequest::ReadMode06 { .. }
         | WorkerRequest::ReadStandardDtc { .. }
@@ -398,7 +422,12 @@ fn worker_adapter_id(request: &WorkerRequest) -> String {
 
 fn worker_route(request: &WorkerRequest) -> String {
     match request {
+        WorkerRequest::ReadMedg981 { item } => format!("7E0>7E8 MEDG9.8.1 {item:?}"),
+        WorkerRequest::DrainMedg981 { .. } => "6A0..6A4 MEDG9.8.1 stream".into(),
         WorkerRequest::ReadMode01 { pid } => format!("Mode 01 PID {pid:02X}"),
+        WorkerRequest::ReadMode01Batch { groups } => {
+            format!("Mode 01 PID batch ({} groups)", groups.len())
+        }
         WorkerRequest::ReadMode09 { pid } => {
             format!("7DF functional Mode 09 PID {pid:02X}")
         }
@@ -434,7 +463,8 @@ fn worker_route(request: &WorkerRequest) -> String {
         ),
         WorkerRequest::Identify { provider_id }
         | WorkerRequest::Connect { provider_id }
-        | WorkerRequest::ConnectSubaruSsm { provider_id } => provider_id.clone(),
+        | WorkerRequest::ConnectSubaruSsm { provider_id }
+        | WorkerRequest::ConnectMedg981 { provider_id, .. } => provider_id.clone(),
         WorkerRequest::ListProviders => "provider_discovery".into(),
         WorkerRequest::DiscoverMode01 => "Mode 01 supported-PID discovery".into(),
         WorkerRequest::Disconnect => "disconnect".into(),
@@ -514,7 +544,9 @@ fn discard_line<R: BufRead>(reader: &mut R) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkerClient, read_bounded_line, worker_route, worker_timeout_message};
+    use super::{
+        WorkerClient, read_bounded_line, request_timeout, worker_route, worker_timeout_message,
+    };
     use lognook_j2534_protocol::{
         MAX_MESSAGE_BYTES, ProtocolError, WorkerRequest, decode_request_line,
     };
@@ -554,6 +586,37 @@ mod tests {
 
         assert!(message.contains("timed out after 1000 ms"));
         assert!(message.contains("Mode 01 PID 00 read"));
+    }
+
+    #[test]
+    fn oem_candidate_reads_get_timeout_above_worker_read_window() {
+        use lognook_j2534_protocol::OemCandidateRequestKind;
+
+        let oem = WorkerRequest::ReadOemCandidate {
+            candidate_id: "candidate".into(),
+            source_id: "source".into(),
+            source_blob_sha: "0".repeat(64),
+            source_url: "https://example.invalid/source".into(),
+            license: "MIT".into(),
+            license_url: "https://example.invalid/license".into(),
+            request_id: 0x7E0,
+            response_id: 0x7E8,
+            request: OemCandidateRequestKind::Mode22 { did: 0x1234 },
+        };
+        let subaru = WorkerRequest::ReadSubaruCandidate {
+            candidate_id: "candidate".into(),
+            source_id: "source".into(),
+            catalog_sha256: "0".repeat(64),
+            request_id: 0x7E0,
+            response_id: 0x7E8,
+            request: OemCandidateRequestKind::Mode21 { identifier: 0x01 },
+        };
+
+        for request in [oem, subaru] {
+            let timeout = request_timeout(&request);
+            assert!(timeout >= Duration::from_millis(4_000));
+            assert!(timeout > Duration::from_millis(2_500));
+        }
     }
 
     #[test]

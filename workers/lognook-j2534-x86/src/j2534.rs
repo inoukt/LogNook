@@ -1,7 +1,7 @@
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
 use lognook_j2534_protocol::OemCandidateFailure;
 use lognook_j2534_protocol::{
-    J2534Identity, Mode01Payload, Mode09Failure, Mode09MalformedFrame, Mode09Payload,
+    J2534Identity, Medg981CanFrame, Mode01Payload, Mode09Failure, Mode09MalformedFrame, Mode09Payload,
     Mode09Response, OemCandidateMalformedFrame, OemCandidatePayload, OemCandidateRequestKind,
     OemCandidateResponse, StandardDtcFailure, StandardDtcMalformedFrame, StandardDtcPayload,
     StandardDtcResponse, StandardDtcService, WorkerErrorKind,
@@ -10,6 +10,7 @@ use std::fmt;
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
 use std::time::Duration;
 
+pub(crate) const CAN_PROTOCOL_ID: u32 = 5;
 pub(crate) const ISO15765_PROTOCOL_ID: u32 = 6;
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
 const ISO9141_PROTOCOL_ID: u32 = 3;
@@ -38,6 +39,41 @@ const READ_WINDOW: Duration = Duration::from_millis(250);
 const IDENTITY_READ_WINDOW: Duration = Duration::from_millis(1_500);
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
 const OEM_CANDIDATE_READ_WINDOW: Duration = Duration::from_millis(2_500);
+#[cfg(all(target_os = "windows", target_arch = "x86"))]
+const SET_CONFIG: u32 = 0x02;
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+const ISO15765_BS: u32 = 0x1E;
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+const ISO15765_STMIN: u32 = 0x1F;
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SConfig {
+    parameter: u32,
+    value: u32,
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86"))]
+#[repr(C)]
+struct SConfigList {
+    num_of_params: u32,
+    config_ptr: *mut SConfig,
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+fn iso15765_zero_latency_configs() -> [SConfig; 2] {
+    [
+        SConfig {
+            parameter: ISO15765_BS,
+            value: 0,
+        },
+        SConfig {
+            parameter: ISO15765_STMIN,
+            value: 0,
+        },
+    ]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadBatch {
@@ -144,7 +180,7 @@ fn build_obd_flow_control_filters() -> Vec<J2534Filter> {
         .collect()
 }
 
-fn is_standard_obd_flow_control_route(request_id: u16, response_id: u16) -> bool {
+pub(crate) fn is_standard_obd_flow_control_route(request_id: u16, response_id: u16) -> bool {
     (0x7E0..=0x7E7).contains(&request_id) && response_id == request_id + 8
 }
 
@@ -183,6 +219,14 @@ fn oem_candidate_request_message(
         OemCandidateRequestKind::Mode21 { identifier } => vec![0x21, identifier],
         OemCandidateRequestKind::Mode22 { did } => {
             vec![0x22, (did >> 8) as u8, did as u8]
+        }
+        OemCandidateRequestKind::Mode22Batch { dids } => {
+            let mut payload = vec![0x22];
+            for did in dids {
+                payload.push((did >> 8) as u8);
+                payload.push(did as u8);
+            }
+            payload
         }
     };
     let mut message = J2534Message::default();
@@ -251,6 +295,12 @@ pub(crate) trait PassThruApi {
     fn open_device(&mut self) -> Result<u32, J2534Failure>;
     fn read_version(&mut self, device: u32) -> Result<J2534Identity, J2534Failure>;
     fn connect_iso15765(&mut self, device: u32) -> Result<u32, J2534Failure>;
+    fn connect_can_500k(&mut self, _device: u32) -> Result<u32, J2534Failure> {
+        Err(J2534Failure::new(
+            WorkerErrorKind::ChannelFailed,
+            "J2534 provider does not support a secondary raw CAN channel",
+        ))
+    }
     fn connect_subaru_ssm(&mut self, _device: u32) -> Result<u32, J2534Failure> {
         Err(J2534Failure::new(
             WorkerErrorKind::ChannelFailed,
@@ -258,6 +308,20 @@ pub(crate) trait PassThruApi {
         ))
     }
     fn start_obd_filter(&mut self, channel: u32) -> Result<(), J2534Failure>;
+    fn start_can_6a0_filter(&mut self, _channel: u32) -> Result<(), J2534Failure> {
+        Err(J2534Failure::new(
+            WorkerErrorKind::ChannelFailed,
+            "J2534 provider does not support raw CAN 0x6A0 filtering",
+        ))
+    }
+    fn read_can_6a0_frames(
+        &mut self,
+        _channel: u32,
+        _max_msgs: usize,
+        _timeout_ms: u32,
+    ) -> Result<Vec<Medg981CanFrame>, J2534Failure> {
+        Ok(Vec::new())
+    }
     fn start_subaru_ssm_filter(&mut self, _channel: u32) -> Result<(), J2534Failure> {
         Err(J2534Failure::new(
             WorkerErrorKind::ChannelFailed,
@@ -284,6 +348,36 @@ pub(crate) trait PassThruApi {
         timeout_ms: u32,
         expected_ecu: Option<u16>,
     ) -> Result<Vec<Mode01Payload>, J2534Failure>;
+    fn read_mode01_group(
+        &mut self,
+        channel: u32,
+        pids: &[u8],
+        timeout_ms: u32,
+        expected_ecu: Option<u16>,
+    ) -> Result<Vec<Mode01Payload>, J2534Failure> {
+        match pids {
+            [pid] => self.read_mode01(channel, *pid, timeout_ms, expected_ecu),
+            [] => Err(J2534Failure::new(
+                WorkerErrorKind::MalformedResponse,
+                "Mode 01 PID group must contain at least one PID",
+            )),
+            _ => Err(J2534Failure::new(
+                WorkerErrorKind::MalformedResponse,
+                "J2534 provider does not support grouped Mode 01 reads",
+            )),
+        }
+    }
+    fn read_medg981(
+        &mut self,
+        _channel: u32,
+        _request: &[u8],
+        _timeout_ms: u32,
+    ) -> Result<Vec<u8>, J2534Failure> {
+        Err(J2534Failure::new(
+            WorkerErrorKind::ChannelFailed,
+            "MEDG9.8.1 diagnostic reads are unavailable",
+        ))
+    }
     fn read_mode06(
         &mut self,
         channel: u32,
@@ -310,6 +404,20 @@ pub(crate) trait PassThruApi {
         request: OemCandidateRequestKind,
         timeout_ms: u32,
     ) -> Result<Vec<OemCandidateResponse>, J2534Failure>;
+    fn start_oem_filter(
+        &mut self,
+        _channel: u32,
+        _request_id: u16,
+        _response_id: u16,
+    ) -> Result<u32, J2534Failure> {
+        Err(J2534Failure::new(
+            WorkerErrorKind::ChannelFailed,
+            "J2534 provider does not support OEM route filters",
+        ))
+    }
+    fn stop_oem_filter(&mut self, _channel: u32, _filter_id: u32) -> Result<(), J2534Failure> {
+        Ok(())
+    }
     fn disconnect(&mut self, channel: u32) -> Result<(), J2534Failure>;
     fn close_device(&mut self, device: u32) -> Result<(), J2534Failure>;
 }
@@ -318,6 +426,131 @@ pub(crate) trait PassThruApi {
 pub(crate) struct SubaruSsmExchange {
     pub response_frame: Vec<u8>,
     pub latency_us: u64,
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+fn medg_response(
+    message: &J2534Message,
+    request: &[u8],
+) -> Result<Option<Vec<u8>>, J2534Failure> {
+    let ignored_status = RX_STATUS_TX_MSG_TYPE | RX_STATUS_START_OF_MESSAGE | RX_STATUS_RX_BREAK
+        | RX_STATUS_ISO15765_ADDR_TYPE | RX_STATUS_CAN_29BIT_ID;
+    if message.protocol_id != ISO15765_PROTOCOL_ID || message.rx_status & ignored_status != 0 {
+        return Ok(None);
+    }
+    let Some(bytes) = message.data.get(..message.data_size as usize) else {
+        return Err(J2534Failure::new(WorkerErrorKind::MalformedResponse, "Invalid MEDG ISO-TP message size"));
+    };
+    let Some((route, payload)) = bytes.split_at_checked(4) else {
+        return Ok(None);
+    };
+    if route != 0x7e8_u32.to_be_bytes() {
+        return Ok(None);
+    }
+    if let [0x7f, service, code] = payload
+        && *service == request[0]
+    {
+        if *code == 0x78 {
+            return Ok(None);
+        }
+        return Err(J2534Failure::new(
+            WorkerErrorKind::NoResponse,
+            format!("MEDG ECU rejected service {service:02X} with NRC {code:02X}"),
+        ));
+    }
+    match (request, payload) {
+        ([0x01, pid], [0x41, echoed, data]) if pid == echoed => Ok(Some(vec![*data])),
+        ([0x23, 0x14, _, _, _, _, len], [0x63, data @ ..]) if data.len() == usize::from(*len) => {
+            Ok(Some(data.to_vec()))
+        }
+        ([0x10, sub], [0x50, echoed, ..]) if sub == echoed => Ok(Some(payload.to_vec())),
+        ([0x27, sub, ..], [0x67, echoed, ..]) if sub == echoed => Ok(Some(payload.to_vec())),
+        ([0x2C, sub, ..], [0x6C, echoed, ..]) if sub == echoed => Ok(Some(payload.to_vec())),
+        ([0x2A, ..], [0x6A, ..]) => Ok(Some(payload.to_vec())),
+        ([0x3D, ..], [0x7D, ..]) => Ok(Some(payload.to_vec())),
+        ([0x3e, 0x00], [0x7e, 0x00]) => Ok(Some(Vec::new())),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86")))]
+fn decode_can_6a0_frame(message: &J2534Message) -> Option<Medg981CanFrame> {
+    let ignored_status = RX_STATUS_TX_MSG_TYPE
+        | RX_STATUS_START_OF_MESSAGE
+        | RX_STATUS_RX_BREAK
+        | RX_STATUS_ISO15765_ADDR_TYPE
+        | RX_STATUS_CAN_29BIT_ID;
+    if message.protocol_id != CAN_PROTOCOL_ID || message.rx_status & ignored_status != 0 {
+        return None;
+    }
+    let size = message.data_size as usize;
+    if !(5..=12).contains(&size) {
+        return None;
+    }
+    let arb_id = u32::from_be_bytes(message.data[..4].try_into().ok()?);
+    if !(0x6A0..=0x6A4).contains(&arb_id) {
+        return None;
+    }
+    Some(Medg981CanFrame {
+        arb_id,
+        data: message.data[4..size].to_vec(),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn medg_replies_match_the_pcm_route_pid_and_exact_memory_length() {
+    fn response(route: u32, payload: &[u8]) -> J2534Message {
+        let mut frame = J2534Message {
+            protocol_id: ISO15765_PROTOCOL_ID,
+            data_size: (4 + payload.len()) as u32,
+            ..Default::default()
+        };
+        frame.data[..4].copy_from_slice(&route.to_be_bytes());
+        frame.data[4..4 + payload.len()].copy_from_slice(payload);
+        frame
+    }
+    let map = [1, 0x0b];
+    assert_eq!(medg_response(&response(0x7e8, &[0x41, 0x0b, 142]), &map).unwrap(), Some(vec![142]));
+    assert!(medg_response(&response(0x7e9, &[0x41, 0x0b, 142]), &map).unwrap().is_none());
+    assert!(medg_response(&response(0x7e8, &[0x41, 0x33, 102]), &map).unwrap().is_none());
+    let ignition = [0x23, 0x14, 0, 0x80, 0x71, 0xe4, 5];
+    assert!(medg_response(&response(0x7e8, &[0x63, 0xc0, 0, 0, 0]), &ignition).unwrap().is_none());
+    assert!(medg_response(&response(0x7e8, &[0x7f, 0x23, 0x78]), &ignition).unwrap().is_none());
+    assert_eq!(medg_response(&response(0x7e8, &[0x63, 0x41, 0x60, 0, 0, 0]), &ignition).unwrap(), Some(vec![0x41, 0x60, 0, 0, 0]));
+    assert_eq!(
+        medg_response(&response(0x7e8, &[0x67, 0x03, 0x12, 0x34, 0x56]), &[0x27, 0x03]).unwrap(),
+        Some(vec![0x67, 0x03, 0x12, 0x34, 0x56])
+    );
+    assert_eq!(
+        medg_response(&response(0x7e8, &[0x6C, 0x02, 0xF2, 0x00]), &[0x2C, 0x02, 0xF2, 0x00, 0x14, 0, 0x80, 0x38, 0x3C, 4]).unwrap(),
+        Some(vec![0x6C, 0x02, 0xF2, 0x00])
+    );
+    assert_eq!(
+        medg_response(&response(0x7e8, &[0x6A]), &[0x2A, 0x03, 0x00]).unwrap(),
+        Some(vec![0x6A])
+    );
+    assert_eq!(
+        medg_response(&response(0x7e8, &[0x7D]), &[0x3D, 0x24, 0, 0x80, 0xBE, 0x70, 0, 8, 0x43, 0x41, 0x4E, 0x35, 0, 0, 2, 0x58]).unwrap(),
+        Some(vec![0x7D])
+    );
+
+    let mut raw_can = J2534Message {
+        protocol_id: CAN_PROTOCOL_ID,
+        data_size: 12,
+        ..Default::default()
+    };
+    raw_can.data[..4].copy_from_slice(&0x6A1_u32.to_be_bytes());
+    raw_can.data[4..12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        decode_can_6a0_frame(&raw_can),
+        Some(Medg981CanFrame {
+            arb_id: 0x6A1,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        })
+    );
+    raw_can.data[..4].copy_from_slice(&0x6A5_u32.to_be_bytes());
+    assert!(decode_can_6a0_frame(&raw_can).is_none());
 }
 
 pub(crate) fn decode_mode01_message(
@@ -354,6 +587,50 @@ pub(crate) fn decode_mode01_message(
         _ => return Err(WorkerErrorKind::MalformedResponse),
     }
 
+    Ok(Some(Mode01Payload {
+        ecu_id: format!("{can_id:03X}"),
+        bytes: payload.to_vec(),
+        latency_us,
+    }))
+}
+
+pub(crate) fn decode_mode01_group_message(
+    message: &J2534Message,
+    requested_pids: &[u8],
+    latency_us: u64,
+) -> Result<Option<Mode01Payload>, WorkerErrorKind> {
+    let Some((&first_pid, rest)) = requested_pids.split_first() else {
+        return Err(WorkerErrorKind::MalformedResponse);
+    };
+    if rest.is_empty() {
+        return decode_mode01_message(message, first_pid, latency_us);
+    }
+    if message.rx_status & (RX_STATUS_TX_MSG_TYPE | RX_STATUS_START_OF_MESSAGE) != 0 {
+        return Ok(None);
+    }
+    if message.rx_status
+        & (RX_STATUS_RX_BREAK | RX_STATUS_ISO15765_ADDR_TYPE | RX_STATUS_CAN_29BIT_ID)
+        != 0
+    {
+        return Err(WorkerErrorKind::MalformedResponse);
+    }
+    let length = message.data_size as usize;
+    if message.protocol_id != ISO15765_PROTOCOL_ID
+        || !(7..=68).contains(&length)
+        || length > MESSAGE_DATA_SIZE
+    {
+        return Err(WorkerErrorKind::MalformedResponse);
+    }
+    let can_id = u32::from_be_bytes(message.data[..4].try_into().expect("four bytes checked"));
+    if !(0x7E8..=0x7EF).contains(&can_id) {
+        return Err(WorkerErrorKind::MalformedResponse);
+    }
+    let payload = &message.data[4..length];
+    match payload.first() {
+        Some(0x41) if payload.get(1) == Some(&first_pid) && payload.len() <= 64 => {}
+        Some(0x7F) if payload.get(1) == Some(&0x01) && payload.len() == 3 => {}
+        _ => return Err(WorkerErrorKind::MalformedResponse),
+    }
     Ok(Some(Mode01Payload {
         ecu_id: format!("{can_id:03X}"),
         bytes: payload.to_vec(),
@@ -602,12 +879,14 @@ fn matches_oem_candidate_response(
         OemCandidateRequestKind::Mode22 { did } => {
             (0x22, vec![0x62, (*did >> 8) as u8, *did as u8])
         }
+        OemCandidateRequestKind::Mode22Batch { .. } => (0x22, vec![0x62]),
     };
     match response {
         OemCandidateResponse::Payload(payload) if payload.response_id == expected_response_id => {
             match payload.bytes.first() {
                 Some(byte) if *byte == positive_prefix[0] => {
-                    payload.bytes.len() < positive_prefix.len()
+                    matches!(request, OemCandidateRequestKind::Mode22Batch { .. })
+                        || payload.bytes.len() < positive_prefix.len()
                         || payload.bytes.starts_with(&positive_prefix)
                 }
                 Some(0x7F) => payload.bytes.get(1).is_none_or(|value| *value == service),
@@ -627,7 +906,7 @@ fn is_oem_candidate_response_pending(
 ) -> bool {
     let service = match request {
         OemCandidateRequestKind::Mode21 { .. } => 0x21,
-        OemCandidateRequestKind::Mode22 { .. } => 0x22,
+        OemCandidateRequestKind::Mode22 { .. } | OemCandidateRequestKind::Mode22Batch { .. } => 0x22,
     };
     matches!(
         response,
@@ -725,6 +1004,31 @@ fn decode_mode01_batch(
     Ok(payloads)
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86"))]
+fn decode_mode01_group_batch(
+    messages: &[J2534Message],
+    requested_pids: &[u8],
+    latency_us: u64,
+) -> Result<Vec<Mode01Payload>, Mode01DecodeFailure> {
+    let mut payloads = Vec::new();
+    for message in messages {
+        match decode_mode01_group_message(message, requested_pids, latency_us) {
+            Ok(Some(payload)) => payloads.push(payload),
+            Ok(None) => {}
+            Err(kind) => {
+                return Err(Mode01DecodeFailure {
+                    kind,
+                    diagnostic: malformed_mode01_diagnostic(
+                        message,
+                        requested_pids.first().copied().unwrap_or(0),
+                    ),
+                });
+            }
+        }
+    }
+    Ok(payloads)
+}
+
 fn filter_standard_pid_responses(
     responses: Vec<Mode09Response>,
     service: u8,
@@ -792,22 +1096,23 @@ fn matching_physical_reply(expected_ecu: Option<u16>, replies: &[Mode01Payload])
 #[cfg(all(target_os = "windows", target_arch = "x86"))]
 mod dynamic {
     use super::{
-        ERR_BUFFER_EMPTY, ERR_TIMEOUT, IDENTITY_READ_WINDOW, ISO15765_FRAME_PAD,
+        CAN_PROTOCOL_ID, ERR_BUFFER_EMPTY, ERR_TIMEOUT, IDENTITY_READ_WINDOW, ISO15765_FRAME_PAD,
         ISO15765_PROTOCOL_ID, ISO9141_NO_CHECKSUM, ISO9141_PROTOCOL_ID, J2534Failure,
         J2534Message, PASS_FILTER,
         MAX_READ_MESSAGES, OEM_CANDIDATE_READ_WINDOW, OemCandidateResponseState, PassThruApi,
         READ_WINDOW, ReadBatch, build_obd_flow_control_filters, build_oem_flow_control_filter,
-        classify_read_batch, decode_mode01_batch, decode_mode09_api_error_messages,
+        SConfigList, SET_CONFIG, classify_read_batch, decode_can_6a0_frame,
+        decode_mode01_group_batch, decode_mode09_api_error_messages,
         decode_mode09_batch, decode_oem_candidate_message, decode_standard_dtc_api_error_messages,
-        decode_standard_dtc_batch, filter_standard_pid_responses,
-        is_standard_obd_flow_control_route, j2534_message_has_data, matching_physical_reply,
-        mode01_request_id, mode09_request_id, no_response_diagnostic,
+        decode_standard_dtc_batch, filter_standard_pid_responses, iso15765_zero_latency_configs,
+        j2534_message_has_data, matching_physical_reply,
+        medg_response, mode01_request_id, mode09_request_id, no_response_diagnostic,
         no_response_mode09_diagnostic, oem_candidate_failure_response,
         oem_candidate_request_message, retain_standard_dtc_failure, standard_dtc_request,
         SubaruSsmExchange, timeout_left_messages_unfilled,
     };
     use lognook_j2534_protocol::{
-        J2534Identity, Mode01Payload, Mode09Response, OemCandidateRequestKind,
+        J2534Identity, Medg981CanFrame, Mode01Payload, Mode09Response, OemCandidateRequestKind,
         OemCandidateResponse, StandardDtcResponse, StandardDtcService, WorkerErrorKind,
         is_supported_mode09_pid,
     };
@@ -842,6 +1147,7 @@ mod dynamic {
     type ReadMessagesFn = unsafe extern "system" fn(u32, *mut J2534Message, *mut u32, u32) -> u32;
     type WriteMessagesFn = unsafe extern "system" fn(u32, *mut J2534Message, *mut u32, u32) -> u32;
     type GetLastErrorFn = unsafe extern "system" fn(*mut c_char) -> u32;
+    type IoctlFn = unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32;
 
     pub(crate) struct DynamicJ2534 {
         module: HMODULE,
@@ -855,6 +1161,7 @@ mod dynamic {
         read_messages: ReadMessagesFn,
         write_messages: WriteMessagesFn,
         get_last_error: Option<GetLastErrorFn>,
+        ioctl: Option<IoctlFn>,
     }
 
     impl DynamicJ2534 {
@@ -884,6 +1191,7 @@ mod dynamic {
                     read_messages: load_function(module, b"PassThruReadMsgs\0")?,
                     write_messages: load_function(module, b"PassThruWriteMsgs\0")?,
                     get_last_error: load_optional_function(module, b"PassThruGetLastError\0"),
+                    ioctl: load_optional_function(module, b"PassThruIoctl\0"),
                 })
             };
             match functions {
@@ -1029,7 +1337,7 @@ mod dynamic {
                         if Instant::now() >= deadline {
                             break;
                         }
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                         continue;
                     }
                     ReadBatch::Stop => break,
@@ -1224,6 +1532,28 @@ mod dynamic {
         }
     }
 
+    impl DynamicJ2534 {
+        fn configure_zero_flow_control(&self, channel: u32) {
+            let Some(ioctl) = self.ioctl else {
+                return;
+            };
+            let mut configs = iso15765_zero_latency_configs();
+            let mut list = SConfigList {
+                num_of_params: configs.len() as u32,
+                config_ptr: configs.as_mut_ptr(),
+            };
+            // Best effort: some providers reject SET_CONFIG; connect must not fail.
+            let _ = unsafe {
+                ioctl(
+                    channel,
+                    SET_CONFIG,
+                    &mut list as *mut SConfigList as *mut c_void,
+                    ptr::null_mut(),
+                )
+            };
+        }
+    }
+
     impl PassThruApi for DynamicJ2534 {
         fn open_device(&mut self) -> Result<u32, J2534Failure> {
             let mut device = 0;
@@ -1268,6 +1598,18 @@ mod dynamic {
             Ok(channel)
         }
 
+        fn connect_can_500k(&mut self, device: u32) -> Result<u32, J2534Failure> {
+            let mut channel = 0;
+            let status =
+                unsafe { (self.connect)(device, CAN_PROTOCOL_ID, 0, 500_000, &mut channel) };
+            self.check_with_kind(
+                WorkerErrorKind::ChannelFailed,
+                "PassThruConnect(CAN, 500k)",
+                status,
+            )?;
+            Ok(channel)
+        }
+
         fn connect_subaru_ssm(&mut self, device: u32) -> Result<u32, J2534Failure> {
             let mut channel = 0;
             let status = unsafe {
@@ -1285,6 +1627,24 @@ mod dynamic {
                 status,
             )?;
             Ok(channel)
+        }
+
+        fn start_oem_filter(
+            &mut self,
+            channel: u32,
+            request_id: u16,
+            response_id: u16,
+        ) -> Result<u32, J2534Failure> {
+            self.start_oem_flow_control_filter(channel, request_id, response_id)
+        }
+
+        fn stop_oem_filter(&mut self, channel: u32, filter_id: u32) -> Result<(), J2534Failure> {
+            let status = unsafe { (self.stop_filter)(channel, filter_id) };
+            self.check_with_kind(
+                WorkerErrorKind::ChannelFailed,
+                "PassThruStopMsgFilter(OEM route)",
+                status,
+            )
         }
 
         fn start_obd_filter(&mut self, channel: u32) -> Result<(), J2534Failure> {
@@ -1306,7 +1666,72 @@ mod dynamic {
                     status,
                 )?;
             }
+            self.configure_zero_flow_control(channel);
             Ok(())
+        }
+
+        fn start_can_6a0_filter(&mut self, channel: u32) -> Result<(), J2534Failure> {
+            let mut mask = J2534Message::default();
+            mask.protocol_id = CAN_PROTOCOL_ID;
+            mask.tx_flags = 0;
+            mask.data_size = 4;
+            mask.data[..4].copy_from_slice(&0x0000_07F8_u32.to_be_bytes());
+
+            let mut pattern = J2534Message::default();
+            pattern.protocol_id = CAN_PROTOCOL_ID;
+            pattern.tx_flags = 0;
+            pattern.data_size = 4;
+            pattern.data[..4].copy_from_slice(&0x0000_06A0_u32.to_be_bytes());
+
+            let mut filter_id = 0;
+            let status = unsafe {
+                (self.start_filter)(
+                    channel,
+                    PASS_FILTER,
+                    &mut mask,
+                    &mut pattern,
+                    ptr::null_mut(),
+                    &mut filter_id,
+                )
+            };
+            self.check_with_kind(
+                WorkerErrorKind::ChannelFailed,
+                "PassThruStartMsgFilter(CAN 0x6A0..0x6A7)",
+                status,
+            )
+        }
+
+        fn read_can_6a0_frames(
+            &mut self,
+            channel: u32,
+            max_msgs: usize,
+            timeout_ms: u32,
+        ) -> Result<Vec<Medg981CanFrame>, J2534Failure> {
+            let capacity = max_msgs.clamp(1, 64);
+            let mut messages = vec![J2534Message::default(); capacity];
+            let mut count = capacity as u32;
+            let status = unsafe {
+                (self.read_messages)(channel, messages.as_mut_ptr(), &mut count, timeout_ms)
+            };
+            if status != 0 && status != ERR_TIMEOUT && status != ERR_BUFFER_EMPTY {
+                return Err(self.call_error(
+                    WorkerErrorKind::PassThruFailed,
+                    "PassThruReadMsgs(CAN 0x6A0)",
+                    status,
+                ));
+            }
+            let received = (count as usize).min(capacity);
+            if received == 0
+                || (status == ERR_TIMEOUT && timeout_left_messages_unfilled(status, &messages[..received]))
+            {
+                return Ok(Vec::new());
+            }
+            let frames = messages[..received]
+                .iter()
+                .filter(|message| j2534_message_has_data(message))
+                .filter_map(decode_can_6a0_frame)
+                .collect();
+            Ok(frames)
         }
 
         fn start_subaru_ssm_filter(&mut self, channel: u32) -> Result<(), J2534Failure> {
@@ -1454,13 +1879,35 @@ mod dynamic {
             timeout_ms: u32,
             expected_ecu: Option<u16>,
         ) -> Result<Vec<Mode01Payload>, J2534Failure> {
+            self.read_mode01_group(channel, &[pid], timeout_ms, expected_ecu)
+        }
+
+        fn read_mode01_group(
+            &mut self,
+            channel: u32,
+            pids: &[u8],
+            timeout_ms: u32,
+            expected_ecu: Option<u16>,
+        ) -> Result<Vec<Mode01Payload>, J2534Failure> {
+            if pids.is_empty()
+                || pids.len() > lognook_j2534_protocol::MAX_MODE01_PIDS_PER_GROUP
+            {
+                return Err(J2534Failure::new(
+                    WorkerErrorKind::MalformedResponse,
+                    format!(
+                        "Mode 01 PID group must contain 1-{} PIDs",
+                        lognook_j2534_protocol::MAX_MODE01_PIDS_PER_GROUP
+                    ),
+                ));
+            }
             let started = Instant::now();
             let mut request = J2534Message::default();
             request.protocol_id = ISO15765_PROTOCOL_ID;
             request.tx_flags = ISO15765_FRAME_PAD;
-            request.data_size = 6;
+            request.data_size = (4 + 1 + pids.len()) as u32;
             request.data[..4].copy_from_slice(&mode01_request_id(expected_ecu)?.to_be_bytes());
-            request.data[4..6].copy_from_slice(&[0x01, pid]);
+            request.data[4] = 0x01;
+            request.data[5..5 + pids.len()].copy_from_slice(pids);
             let mut written = 1;
             let status =
                 unsafe { (self.write_messages)(channel, &mut request, &mut written, timeout_ms) };
@@ -1506,7 +1953,7 @@ mod dynamic {
                         if Instant::now() >= deadline {
                             break;
                         }
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                         continue;
                     }
                     ReadBatch::Stop => break,
@@ -1519,7 +1966,7 @@ mod dynamic {
                     started.elapsed().as_micros().min(u64::MAX as u128) as u64
                 });
                 responses.extend(
-                    decode_mode01_batch(&messages[..batch_count], pid, *latency_us)
+                    decode_mode01_group_batch(&messages[..batch_count], pids, *latency_us)
                         .map_err(|failure| J2534Failure::new(failure.kind, failure.diagnostic))?,
                 );
                 if stop_after || matching_physical_reply(expected_ecu, &responses) {
@@ -1529,7 +1976,7 @@ mod dynamic {
             if responses.is_empty() {
                 return Err(J2534Failure::new(
                     WorkerErrorKind::NoResponse,
-                    no_response_diagnostic(pid, started.elapsed().as_millis()),
+                    no_response_diagnostic(pids[0], started.elapsed().as_millis()),
                 ));
             }
             Ok(responses)
@@ -1684,56 +2131,73 @@ mod dynamic {
                     "OEM candidate requires distinct exact 11-bit request and response IDs",
                 ));
             }
-            let filter_id = if is_standard_obd_flow_control_route(request_id, response_id) {
-                None
-            } else {
-                Some(self.start_oem_flow_control_filter(channel, request_id, response_id)?)
-            };
-            let started = Instant::now();
-            let result = self.read_oem_candidate_exchange(
+            lognook_j2534_protocol::validate_oem_candidate_request_kind(&request)
+                .map_err(|message| J2534Failure::new(WorkerErrorKind::MalformedResponse, message))?;
+            // Route filters are cached and bounded by J2534Session.
+            self.read_oem_candidate_exchange(
                 channel,
                 request_id,
                 response_id,
                 request,
                 timeout_ms,
-            );
-            let cleanup = filter_id.and_then(|filter_id| {
-                let status = unsafe { (self.stop_filter)(channel, filter_id) };
-                self.check_with_kind(
-                    WorkerErrorKind::ChannelFailed,
-                    "PassThruStopMsgFilter(OEM route)",
-                    status,
-                )
-                .err()
-            });
-            match (result, cleanup) {
-                (Ok(mut responses), Some(error)) => {
-                    responses.push(oem_candidate_failure_response(
-                        request_id,
-                        response_id,
-                        error.kind,
-                        format!(
-                            "Temporary OEM route filter cleanup failed: {}",
-                            error.message
-                        ),
-                        started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-                    ));
-                    Ok(responses)
-                }
-                (Err(exchange_error), Some(cleanup_error)) => Err(J2534Failure::new(
-                    exchange_error.kind,
-                    format!(
-                        "{}; temporary OEM route filter cleanup failed: {}",
-                        exchange_error.message, cleanup_error.message
-                    ),
-                )),
-                (result, None) => result,
-            }
+            )
         }
 
         fn disconnect(&mut self, channel: u32) -> Result<(), J2534Failure> {
             let status = unsafe { (self.disconnect)(channel) };
             self.check("PassThruDisconnect", status)
+        }
+
+        fn read_medg981(
+            &mut self,
+            channel: u32,
+            request: &[u8],
+            timeout_ms: u32,
+        ) -> Result<Vec<u8>, J2534Failure> {
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            let mut message = J2534Message::default();
+            message.protocol_id = ISO15765_PROTOCOL_ID;
+            message.tx_flags = ISO15765_FRAME_PAD;
+            message.data_size = (4 + request.len()) as u32;
+            message.data[..4].copy_from_slice(&0x7e0_u32.to_be_bytes());
+            message.data[4..4 + request.len()].copy_from_slice(request);
+            let mut count = 1;
+            let status = unsafe { (self.write_messages)(channel, &mut message, &mut count, timeout_ms) };
+            self.check("PassThruWriteMsgs(MEDG9.8.1)", status)?;
+            if count != 1 {
+                return Err(J2534Failure::new(WorkerErrorKind::PassThruFailed, "OpenPort did not accept the MEDG request"));
+            }
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let mut response = J2534Message::default();
+                let mut count = 1;
+                let remaining_ms = remaining.as_millis().clamp(1, u128::from(timeout_ms)) as u32;
+                let status = unsafe { (self.read_messages)(channel, &mut response, &mut count, remaining_ms) };
+                if timeout_left_messages_unfilled(status, std::slice::from_ref(&response)) {
+                    break;
+                }
+                match classify_read_batch(status, count, 1).map_err(|kind| {
+                    J2534Failure::new(kind, "OpenPort returned an invalid MEDG message count")
+                })? {
+                    ReadBatch::Messages { stop_after, .. } => {
+                        if let Some(data) = medg_response(&response, request)? {
+                            return Ok(data);
+                        }
+                        if stop_after {
+                            break;
+                        }
+                    }
+                    ReadBatch::Retry => thread::sleep(Duration::from_millis(1)),
+                    ReadBatch::Stop => break,
+                    ReadBatch::ApiError(status) => return Err(self.call_error(
+                        WorkerErrorKind::PassThruFailed, "PassThruReadMsgs(MEDG9.8.1)", status,
+                    )),
+                }
+            }
+            Err(J2534Failure::new(WorkerErrorKind::Timeout, "MEDG ECU response timed out"))
         }
 
         fn close_device(&mut self, device: u32) -> Result<(), J2534Failure> {
@@ -1787,7 +2251,8 @@ mod tests {
         ERR_BUFFER_EMPTY, ERR_TIMEOUT, ISO15765_PROTOCOL_ID, J2534Message,
         OemCandidateResponseState, RX_STATUS_TX_MSG_TYPE, ReadBatch,
         build_obd_flow_control_filters, build_oem_flow_control_filter, classify_read_batch,
-        decode_mode01_batch, decode_mode01_message, decode_mode09_api_error_messages,
+        decode_mode01_batch, decode_mode01_group_message, decode_mode01_message,
+        decode_mode09_api_error_messages,
         decode_mode09_batch, decode_mode09_message, decode_oem_candidate_message,
         decode_standard_dtc_api_error_messages, decode_standard_dtc_message,
         is_standard_obd_flow_control_route, matching_physical_reply, mode01_request_id,
@@ -1869,6 +2334,38 @@ mod tests {
         assert_eq!(request.tx_flags, super::ISO15765_FRAME_PAD);
         assert_eq!(request.data_size, 7);
         assert_eq!(&request.data[..7], &[0, 0, 0x07, 0x10, 0x22, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn oem_candidate_batch_request_is_one_iso15765_payload_with_all_dids() {
+        let request = oem_candidate_request_message(
+            0x7E0,
+            OemCandidateRequestKind::Mode22Batch {
+                dids: vec![0xF40C, 0xF40D, 0xF405],
+            },
+        );
+        assert_eq!(request.data_size, 11);
+        assert_eq!(
+            &request.data[..11],
+            &[0, 0, 0x07, 0xE0, 0x22, 0xF4, 0x0C, 0xF4, 0x0D, 0xF4, 0x05]
+        );
+    }
+
+    #[test]
+    fn oem_candidate_batch_accepts_any_positive_mode22_payload_for_unpacking() {
+        let request = OemCandidateRequestKind::Mode22Batch {
+            dids: vec![0xF40C, 0xF40D, 0xF405],
+        };
+        let mut state = OemCandidateResponseState::default();
+        let positive = decode_oem_candidate_message(
+            &dtc_message(0x7E8, &[0x62, 0xF4, 0x0D, 0x20, 0xF4, 0x0C, 0x10, 0xF4, 0x05]),
+            1,
+        )
+        .unwrap();
+        assert!(state.accept(positive, 0x7E8, &request).is_some());
+        let pending = decode_oem_candidate_message(&dtc_message(0x7E8, &[0x7F, 0x22, 0x78]), 1).unwrap();
+        assert!(state.accept(pending, 0x7E8, &request).is_none());
+        assert!(state.pending.is_some());
     }
 
     #[test]
@@ -2473,5 +2970,53 @@ mod tests {
             decode_mode01_message(&aggregated, 0x0C, 0),
             Err(WorkerErrorKind::MalformedResponse)
         );
+    }
+
+    #[test]
+    fn multi_pid_mode01_reassembled_payload_up_to_64_bytes_decodes() {
+        let bytes = [
+            0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x40, 0x05, 0x7A, 0x0B, 0x66, 0x11, 0x80, 0x04, 0x55,
+        ];
+        let message = dtc_message(0x7E8, &bytes);
+        let pids = [0x0C, 0x0D, 0x05, 0x0B, 0x11, 0x04];
+        let payload = decode_mode01_group_message(&message, &pids, 9_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.ecu_id, "7E8");
+        assert_eq!(payload.bytes, bytes);
+        assert_eq!(payload.latency_us, 9_000);
+        assert_eq!(
+            decode_mode01_message(&message, 0x0C, 0),
+            Err(WorkerErrorKind::MalformedResponse)
+        );
+
+        let negative = dtc_message(0x7E8, &[0x7F, 0x01, 0x12]);
+        let payload = decode_mode01_group_message(&negative, &pids, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.bytes, [0x7F, 0x01, 0x12]);
+
+        let mut wrong_pid = dtc_message(0x7E8, &bytes);
+        wrong_pid.data[5] = 0x0D;
+        assert_eq!(
+            decode_mode01_group_message(&wrong_pid, &pids, 0),
+            Err(WorkerErrorKind::MalformedResponse)
+        );
+        let mut oversize = vec![0x41];
+        oversize.extend_from_slice(&[0x0C; 64]);
+        assert_eq!(
+            decode_mode01_group_message(&dtc_message(0x7E8, &oversize), &pids, 0),
+            Err(WorkerErrorKind::MalformedResponse)
+        );
+    }
+
+    #[test]
+    fn iso15765_zero_latency_config_requests_bs0_and_stmin0() {
+        let configs = super::iso15765_zero_latency_configs();
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].parameter, 0x1E);
+        assert_eq!(configs[0].value, 0);
+        assert_eq!(configs[1].parameter, 0x1F);
+        assert_eq!(configs[1].value, 0);
     }
 }

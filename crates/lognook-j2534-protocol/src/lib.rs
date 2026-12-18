@@ -13,6 +13,10 @@ pub const MAX_OEM_CANDIDATE_RESPONSES: usize = 3;
 pub const MAX_OEM_CANDIDATE_RAW_BYTES: usize = 4_128;
 pub const MAX_SUBARU_SSM_ADDRESSES: usize = 256;
 pub const MAX_SUBARU_SSM_CANDIDATES: usize = 64;
+pub const MAX_MODE01_PIDS_PER_GROUP: usize = 6;
+pub const MAX_MODE01_BATCH_GROUPS: usize = 16;
+const MAX_MODE01_BATCH_RESPONDERS: usize = 8;
+const MAX_MODE01_BATCH_PAYLOAD_BYTES: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +46,13 @@ pub struct Mode01Payload {
     pub ecu_id: String,
     pub bytes: Vec<u8>,
     pub latency_us: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Mode01BatchGroupResponse {
+    Payloads { responses: Vec<Mode01Payload> },
+    Error { kind: WorkerErrorKind, message: String },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -79,6 +90,21 @@ pub struct Mode09Failure {
 pub enum OemCandidateRequestKind {
     Mode21 { identifier: u8 },
     Mode22 { did: u16 },
+    Mode22Batch { dids: Vec<u16> },
+}
+
+pub fn validate_oem_candidate_request_kind(
+    request: &OemCandidateRequestKind,
+) -> Result<(), String> {
+    if let OemCandidateRequestKind::Mode22Batch { dids } = request
+        && (dids.is_empty() || dids.len() > 3)
+    {
+        return Err(format!(
+            "Mode 22 batch request must contain 1-3 DIDs, got {}",
+            dids.len()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -125,6 +151,35 @@ pub struct SubaruSsmReadPayload {
     pub read_frames: Vec<String>,
     pub latency_us: u64,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Medg981Read {
+    Map,
+    Baro,
+    Knock,
+    Ignition,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Medg981Transport {
+    Can5,
+    Periodic2a,
+    #[default]
+    Polling,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Medg981CanFrame {
+    pub arb_id: u32,
+    #[serde(with = "hex_byte_vec")]
+    pub data: Vec<u8>,
+}
+
+pub const MAX_MEDG981_BATCH_FRAMES: usize = 64;
+pub const MAX_MEDG981_DRAIN_TIMEOUT_MS: u32 = 500;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(
@@ -300,9 +355,23 @@ pub enum WorkerRequest {
     ConnectSubaruSsm {
         provider_id: String,
     },
+    ConnectMedg981 {
+        provider_id: String,
+        #[serde(default)]
+        can5: bool,
+    },
+    ReadMedg981 {
+        item: Medg981Read,
+    },
+    DrainMedg981 {
+        timeout_ms: u32,
+    },
     DiscoverMode01,
     ReadMode01 {
         pid: u8,
+    },
+    ReadMode01Batch {
+        groups: Vec<Vec<u8>>,
     },
     ReadMode09 {
         pid: u8,
@@ -361,8 +430,23 @@ pub enum WorkerResponse {
     Connected {
         identity: J2534Identity,
     },
+    Medg981Connected {
+        identity: J2534Identity,
+        transport: Medg981Transport,
+    },
+    Medg981Data {
+        item: Medg981Read,
+        data: Vec<u8>,
+    },
+    Medg981Batch {
+        transport: Medg981Transport,
+        frames: Vec<Medg981CanFrame>,
+    },
     Mode01Responses {
         responses: Vec<Mode01Payload>,
+    },
+    Mode01BatchResponses {
+        groups: Vec<Mode01BatchGroupResponse>,
     },
     Mode09Responses {
         responses: Vec<Mode09Response>,
@@ -451,6 +535,11 @@ pub fn encode_request_line(request: &WorkerRequest) -> Result<Vec<u8>, ProtocolE
             *response_id,
         )?;
     }
+    if let WorkerRequest::ReadOemCandidate { request, .. }
+    | WorkerRequest::ReadSubaruCandidate { request, .. } = request
+    {
+        validate_oem_candidate_request_kind(request).map_err(ProtocolError::Malformed)?;
+    }
     if let WorkerRequest::ReadSubaruSsmAddresses {
         candidate_ids,
         source_id,
@@ -476,6 +565,16 @@ pub fn encode_request_line(request: &WorkerRequest) -> Result<Vec<u8>, ProtocolE
             "Mode 09 PID {pid:02X} is not an identity PID"
         )));
     }
+    if let WorkerRequest::DrainMedg981 { timeout_ms } = request
+        && *timeout_ms > MAX_MEDG981_DRAIN_TIMEOUT_MS
+    {
+        return Err(ProtocolError::Malformed(format!(
+            "MEDG9.8.1 drain timeout {timeout_ms} ms exceeds {MAX_MEDG981_DRAIN_TIMEOUT_MS} ms"
+        )));
+    }
+    if let WorkerRequest::ReadMode01Batch { groups } = request {
+        validate_mode01_batch_groups(groups)?;
+    }
     encode_line(request)
 }
 
@@ -485,7 +584,11 @@ pub fn decode_request_line(line: &[u8]) -> Result<WorkerRequest, ProtocolError> 
     let fields = match kind {
         "list_providers" | "discover_mode01" | "disconnect" => &["type"][..],
         "identify" | "connect" | "connect_subaru_ssm" => &["type", "provider_id"][..],
+        "connect_medg981" => &["type", "provider_id", "can5"][..],
+        "read_medg981" => &["type", "item"][..],
+        "drain_medg981" => &["type", "timeout_ms"][..],
         "read_mode01" => &["type", "pid"][..],
+        "read_mode01_batch" => &["type", "groups"][..],
         "read_mode09" => &["type", "pid"][..],
         "read_mode06" => &["type", "test_id"][..],
         "read_standard_dtc" => &["type", "service"][..],
@@ -574,6 +677,11 @@ pub fn decode_request_line(line: &[u8]) -> Result<WorkerRequest, ProtocolError> 
             *response_id,
         )?;
     }
+    if let WorkerRequest::ReadOemCandidate { request, .. }
+    | WorkerRequest::ReadSubaruCandidate { request, .. } = &request
+    {
+        validate_oem_candidate_request_kind(request).map_err(ProtocolError::Malformed)?;
+    }
     if let WorkerRequest::ReadSubaruSsmAddresses {
         candidate_ids,
         source_id,
@@ -592,6 +700,16 @@ pub fn decode_request_line(line: &[u8]) -> Result<WorkerRequest, ProtocolError> 
             addresses,
         )?;
     }
+    if let WorkerRequest::ReadMode01Batch { groups } = &request {
+        validate_mode01_batch_groups(groups)?;
+    }
+    if let WorkerRequest::DrainMedg981 { timeout_ms } = &request
+        && *timeout_ms > MAX_MEDG981_DRAIN_TIMEOUT_MS
+    {
+        return Err(ProtocolError::Malformed(format!(
+            "MEDG9.8.1 drain timeout {timeout_ms} ms exceeds {MAX_MEDG981_DRAIN_TIMEOUT_MS} ms"
+        )));
+    }
     Ok(request)
 }
 
@@ -601,6 +719,12 @@ pub fn encode_response_line(response: &WorkerResponse) -> Result<Vec<u8>, Protoc
     }
     if let WorkerResponse::SubaruSsmRead { payload } = response {
         validate_subaru_ssm_payload(payload)?;
+    }
+    if let WorkerResponse::Medg981Batch { frames, .. } = response {
+        validate_medg981_batch_frames(frames)?;
+    }
+    if let WorkerResponse::Mode01BatchResponses { groups } = response {
+        validate_mode01_batch_responses(groups)?;
     }
     encode_line(response)
 }
@@ -613,7 +737,11 @@ pub fn decode_response_line(line: &[u8]) -> Result<WorkerResponse, ProtocolError
         "disconnected" => &["type"][..],
         "providers" => &["type", "providers", "diagnostics"][..],
         "identity" | "connected" => &["type", "identity"][..],
+        "medg981_connected" => &["type", "identity", "transport"][..],
+        "medg981_data" => &["type", "item", "data"][..],
+        "medg981_batch" => &["type", "transport", "frames"][..],
         "mode01_responses" => &["type", "responses"][..],
+        "mode01_batch_responses" => &["type", "groups"][..],
         "mode09_responses" => &["type", "responses"][..],
         "mode06_responses" => &["type", "responses"][..],
         "standard_dtc_responses" => &["type", "responses"][..],
@@ -634,7 +762,96 @@ pub fn decode_response_line(line: &[u8]) -> Result<WorkerResponse, ProtocolError
     if let WorkerResponse::SubaruSsmRead { payload } = &response {
         validate_subaru_ssm_payload(payload)?;
     }
+    if let WorkerResponse::Medg981Batch { frames, .. } = &response {
+        validate_medg981_batch_frames(frames)?;
+    }
+    if let WorkerResponse::Mode01BatchResponses { groups } = &response {
+        validate_mode01_batch_responses(groups)?;
+    }
     Ok(response)
+}
+
+pub fn validate_mode01_batch_groups(groups: &[Vec<u8>]) -> Result<(), ProtocolError> {
+    if groups.is_empty() || groups.len() > MAX_MODE01_BATCH_GROUPS {
+        return Err(ProtocolError::Malformed(format!(
+            "Mode 01 PID batch must contain 1-{MAX_MODE01_BATCH_GROUPS} groups"
+        )));
+    }
+    for group in groups {
+        if group.is_empty() || group.len() > MAX_MODE01_PIDS_PER_GROUP {
+            return Err(ProtocolError::Malformed(format!(
+                "Mode 01 PID group must contain 1-{MAX_MODE01_PIDS_PER_GROUP} PIDs"
+            )));
+        }
+        if group
+            .iter()
+            .enumerate()
+            .any(|(index, pid)| group[..index].contains(pid))
+        {
+            return Err(ProtocolError::Malformed(
+                "Mode 01 PID group must contain unique PIDs".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mode01_batch_responses(
+    groups: &[Mode01BatchGroupResponse],
+) -> Result<(), ProtocolError> {
+    if groups.is_empty() || groups.len() > MAX_MODE01_BATCH_GROUPS {
+        return Err(ProtocolError::Malformed(format!(
+            "Mode 01 batch response must contain 1-{MAX_MODE01_BATCH_GROUPS} groups"
+        )));
+    }
+    for group in groups {
+        match group {
+            Mode01BatchGroupResponse::Payloads { responses } => {
+                if responses.len() > MAX_MODE01_BATCH_RESPONDERS {
+                    return Err(ProtocolError::Malformed(format!(
+                        "Mode 01 batch group response exceeds {MAX_MODE01_BATCH_RESPONDERS} responders"
+                    )));
+                }
+                for payload in responses {
+                    if payload.ecu_id.is_empty()
+                        || payload.ecu_id.len() > 16
+                        || payload.bytes.is_empty()
+                        || payload.bytes.len() > MAX_MODE01_BATCH_PAYLOAD_BYTES
+                    {
+                        return Err(ProtocolError::Malformed(
+                            "Mode 01 batch payload fields are malformed or exceed their bounds"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            Mode01BatchGroupResponse::Error { message, .. } => {
+                if message.len() > 4_096 {
+                    return Err(ProtocolError::Malformed(
+                        "Mode 01 batch group error message exceeds 4096 bytes".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_medg981_batch_frames(frames: &[Medg981CanFrame]) -> Result<(), ProtocolError> {
+    if frames.len() > MAX_MEDG981_BATCH_FRAMES {
+        return Err(ProtocolError::Malformed(format!(
+            "MEDG9.8.1 batch frame count {} exceeds {MAX_MEDG981_BATCH_FRAMES}",
+            frames.len()
+        )));
+    }
+    for frame in frames {
+        if frame.arb_id > 0x7FF || frame.data.len() > 8 {
+            return Err(ProtocolError::Malformed(
+                "MEDG9.8.1 CAN frame must use an 11-bit arbitration ID and at most 8 bytes".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_oem_candidate_request_fields(
@@ -1191,5 +1408,209 @@ mod tests {
 
         assert!(encode_response_line(&too_many).is_err());
         assert!(encode_response_line(&too_large).is_err());
+    }
+
+    #[test]
+    fn medg981_wire_requests_and_responses_round_trip_and_stay_bounded() {
+        use super::{J2534Identity, Medg981CanFrame, Medg981Read, Medg981Transport};
+
+        for request in [
+            WorkerRequest::ConnectMedg981 {
+                provider_id: "tactrix-openport2".into(),
+                can5: false,
+            },
+            WorkerRequest::ConnectMedg981 {
+                provider_id: "tactrix-openport2".into(),
+                can5: true,
+            },
+            WorkerRequest::ReadMedg981 {
+                item: Medg981Read::Knock,
+            },
+            WorkerRequest::DrainMedg981 { timeout_ms: 40 },
+        ] {
+            let encoded = encode_request_line(&request).unwrap();
+            assert_eq!(decode_request_line(&encoded).unwrap(), request);
+        }
+        // Backward-compatible ConnectMedg981 without explicit `can5` defaults to false.
+        assert_eq!(
+            decode_request_line(br#"{"type":"connect_medg981","provider_id":"tactrix-openport2"}"#)
+                .unwrap(),
+            WorkerRequest::ConnectMedg981 {
+                provider_id: "tactrix-openport2".into(),
+                can5: false,
+            }
+        );
+        assert!(
+            decode_request_line(br#"{"type":"connect_medg981","provider_id":"tactrix-openport2","extra":true}"#)
+                .is_err()
+        );
+        assert!(decode_request_line(br#"{"type":"drain_medg981","timeout_ms":501}"#).is_err());
+
+        for response in [
+            WorkerResponse::Medg981Connected {
+                identity: J2534Identity {
+                    firmware: "1.17".into(),
+                    dll_version: "1.02".into(),
+                    api_version: "04.04".into(),
+                },
+                transport: Medg981Transport::Periodic2a,
+            },
+            WorkerResponse::Medg981Data {
+                item: Medg981Read::Ignition,
+                data: vec![0x41, 0x60, 0x00, 0x00],
+            },
+            WorkerResponse::Medg981Batch {
+                transport: Medg981Transport::Can5,
+                frames: vec![Medg981CanFrame {
+                    arb_id: 0x6A0,
+                    data: vec![0x11, 0x01, 0x02, 0x58, 0x01, 0x22, 0x00, 0x00],
+                }],
+            },
+        ] {
+            let encoded = encode_response_line(&response).unwrap();
+            assert_eq!(decode_response_line(&encoded).unwrap(), response);
+        }
+        assert!(
+            encode_response_line(&WorkerResponse::Medg981Batch {
+                transport: Medg981Transport::Can5,
+                frames: vec![Medg981CanFrame {
+                    arb_id: 0x800,
+                    data: vec![0; 8],
+                }],
+            })
+            .is_err()
+        );
+        assert!(
+            encode_response_line(&WorkerResponse::Medg981Batch {
+                transport: Medg981Transport::Can5,
+                frames: vec![Medg981CanFrame {
+                    arb_id: 0x6A0,
+                    data: vec![0; 9],
+                }],
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mode01_batch_round_trips_and_rejects_invalid_groups() {
+        let request = WorkerRequest::ReadMode01Batch {
+            groups: vec![vec![0x0C, 0x0D, 0x05], vec![0x11]],
+        };
+        let encoded = encode_request_line(&request).unwrap();
+        assert_eq!(decode_request_line(&encoded).unwrap(), request);
+
+        let response = WorkerResponse::Mode01BatchResponses {
+            groups: vec![
+                super::Mode01BatchGroupResponse::Payloads {
+                    responses: vec![super::Mode01Payload {
+                        ecu_id: "7E8".into(),
+                        bytes: vec![0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x40],
+                        latency_us: 900,
+                    }],
+                },
+                super::Mode01BatchGroupResponse::Error {
+                    kind: WorkerErrorKind::NoResponse,
+                    message: "No response for standard Mode 01 PID 0C after 250 ms".into(),
+                },
+            ],
+        };
+        let encoded = encode_response_line(&response).unwrap();
+        assert_eq!(decode_response_line(&encoded).unwrap(), response);
+
+        for groups in [
+            vec![],
+            vec![vec![]],
+            vec![vec![0x0C; 7]],
+            vec![vec![0x0C, 0x0C]],
+            vec![vec![0x0C]; 17],
+        ] {
+            let request = WorkerRequest::ReadMode01Batch {
+                groups: groups.clone(),
+            };
+            assert!(
+                encode_request_line(&request).is_err(),
+                "groups: {groups:?}"
+            );
+            let line = format!(
+                "{{\"type\":\"read_mode01_batch\",\"groups\":{}}}",
+                serde_json::to_string(&groups).unwrap()
+            );
+            assert!(decode_request_line(line.as_bytes()).is_err());
+        }
+        assert!(
+            encode_request_line(&WorkerRequest::ReadMode01Batch {
+                groups: vec![vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06]; 16],
+            })
+            .is_ok()
+        );
+        assert!(
+            encode_response_line(&WorkerResponse::Mode01BatchResponses { groups: vec![] })
+                .is_err()
+        );
+        assert!(
+            decode_response_line(br#"{"type":"mode01_batch_responses","groups":[]}"#).is_err()
+        );
+        assert!(
+            decode_response_line(
+                br#"{"type":"mode01_batch_responses","groups":[{"type":"payloads","responses":[{"ecu_id":"7E8","bytes":[],"latency_us":0}]}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mode22_batch_round_trips_and_validates_did_bounds() {
+        let request = WorkerRequest::ReadOemCandidate {
+            candidate_id: "ford-mode22-batch-test".into(),
+            source_id: "OBDB_FORD_TEST".into(),
+            source_blob_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            source_url: "https://example.test/ford".into(),
+            license: "CC BY-SA 4.0".into(),
+            license_url: "https://creativecommons.org/licenses/by-sa/4.0/".into(),
+            request_id: 0x7E0,
+            response_id: 0x7E8,
+            request: OemCandidateRequestKind::Mode22Batch {
+                dids: vec![0xF40C, 0xF40D, 0xF405],
+            },
+        };
+        let encoded = encode_request_line(&request).unwrap();
+        assert_eq!(decode_request_line(&encoded).unwrap(), request);
+
+        let subaru = WorkerRequest::ReadSubaruCandidate {
+            candidate_id: format!("subaru-candidate_{}", "a".repeat(64)),
+            source_id: "SUBARU_OEM_40_01B_ABCD1234".into(),
+            catalog_sha256: "a".repeat(64),
+            request_id: 0x7E0,
+            response_id: 0x7E8,
+            request: OemCandidateRequestKind::Mode22Batch {
+                dids: vec![0x147E, 0x147F],
+            },
+        };
+        let encoded = encode_request_line(&subaru).unwrap();
+        assert_eq!(decode_request_line(&encoded).unwrap(), subaru);
+
+        for dids in [vec![], vec![1, 2, 3, 4]] {
+            let invalid = WorkerRequest::ReadOemCandidate {
+                candidate_id: "ford-mode22-batch-test".into(),
+                source_id: "OBDB_FORD_TEST".into(),
+                source_blob_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                source_url: "https://example.test/ford".into(),
+                license: "CC BY-SA 4.0".into(),
+                license_url: "https://creativecommons.org/licenses/by-sa/4.0/".into(),
+                request_id: 0x7E0,
+                response_id: 0x7E8,
+                request: OemCandidateRequestKind::Mode22Batch {
+                    dids: dids.clone(),
+                },
+            };
+            assert!(encode_request_line(&invalid).is_err(), "dids: {dids:?}");
+            let mut value = serde_json::to_value(&invalid).unwrap();
+            value["request"]["dids"] = serde_json::json!(dids);
+            assert!(
+                decode_request_line(value.to_string().as_bytes()).is_err(),
+                "dids: {dids:?}"
+            );
+        }
     }
 }

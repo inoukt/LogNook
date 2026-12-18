@@ -1,5 +1,84 @@
 # LogNook project status
 
+- 2026-12-17: Completed generic Mode `0x01` & continuous OEM logging speedups
+  across all hardware adapters (OpenPort 2.0, Candlelight GS-USB OBD, OBDLink
+  SX, ELM327 BT, Xtool A30 BT; plan
+  [2026-12-15-oem-and-mode01-fast-logging.md](docs/superpowers/plans/2026-12-15-oem-and-mode01-fast-logging.md)):
+  - **P0 reliability fixes**: raised `WorkerClient` OEM/Subaru candidate
+    timeout to `4 s` (preventing premature 1 s worker kills against the 2.5 s
+    worker window), retained the J2534 session on transient Mode `0x01`
+    `NoResponse`/`Timeout`, fixed split serial/BT `write_all` TX calls on SX
+    and ELM327, and fixed `profile_standby` sleep deadline so OEM polling never
+    busy-spins.
+  - **Fast Mode `0x01` across all adapters**: removed the inherited 100 ms
+    `sample_interval()` cap on SX/ELM327/A30 (`Duration::ZERO`, self-paced by
+    ECU latency), cached the standard OBD signal catalog (`OnceLock`), added
+    probed multi-PID Mode `0x01` (≤6 PIDs per CAN request with automatic
+    single-PID fallback) on OpenPort 2.0 (`ReadMode01Batch` + optional
+    `PassThruIoctl` `ISO15765_BS=0`/`ISO15765_STMIN=0` + 1 ms empty retry),
+    Candlelight `CanObdAdapter` (reusing ISO-TP FF/FC/CF + 250 ms live timeout
+    + 8-URB pipelined async bulk IN reader with `drain_rx()`), OBDLink SX
+    (6-PID `STPX`, temporary RAM-only `STSBR` high-baud negotiation switching
+    host baud after `OK\r` before reading the new-baud `>` prompt, and non-CAN
+    `01XX1`), ELM327 (probed `ATAT2`, physical `ATSH`/`ATCRA`, exact ISO-TP
+    frame-count suffix `1..=6`, clone-safe fallback), and Xtool A30 (PID
+    deduplication, probed multi-PID with fallback, direct binary OEM decode).
+  - **Generic OEM scheduler & adapter fast paths**: lowered OEM pacing floor to
+    `5 ms` with fair Mode `0x01`/OEM interleaving, switched to per-group
+    exponential backoff (excluding `out_of_range` display warnings), pre-compiled
+    `decoder_json` once per plan, added SX CAN 11/500 validation + `STPX R:`
+    with `7F xx 78` fallback, ELM327 sticky `ATSH`/`ATCRA` caching, OpenPort
+    bounded 2-slot LRU OEM filter cache (respecting the 10-filter hardware cap
+    alongside the 8 standard OBD filters), and probed UDS Service `0x22`
+    multi-DID batching (≤3 fixed-width DIDs per single CAN TX frame with
+    automatic per-route single-DID fallback).
+  - All optimizations stay strictly read-only, live inside `lognook-core` /
+    `lognook-j2534-worker` (automatic UI + MCP parity), and are verified by
+    unit/fixture tests (`cargo test --workspace` 0 failures / 0 warnings,
+    `i686` worker 68/68, UI 254/254, `svelte-check` 0 errors / 0 warnings).
+    Release builds produced `target/release/lognook-desktop.exe` (34,997,248
+    bytes) and `target/i686-pc-windows-msvc/release/lognook-j2534-worker.exe`
+    (555,520 bytes). Physical vehicle throughput validation remains pending
+    connected hardware tests.
+
+- 2026-12-14: Upgraded **OpenPort 2 → MEDG9.8.1 tuning** and **MEDG fast log**
+  to full multi-transport high-speed streaming and 18-channel telemetry:
+  - Fixed missing `connect_medg981` / `read_medg981` / `medg981_data` IPC
+    allow-list entries in `lognook-j2534-protocol` and added typed
+    `drain_medg981`, `medg981_connected`, and `medg981_batch` messages.
+  - Added secondary raw CAN (`0x6A0..0x6A7`, `PASS_FILTER` mask `0x7F8`/pattern
+    `0x6A0`, J2534 partial-read `ERR_TIMEOUT` support) in the 32-bit x86 worker.
+  - Default direct mode is 100% read-only (zero `0x3D` writes) and uses native
+    Ford **`0x2C + 0x2A`** periodic streaming (15 DIDs strictly `<= 0x0080A457`,
+    10-byte single-segment `0x2C 02`, auto-`0x27 03/04` on `NRC 0x33`) with
+    interleaved MAP (`01 0B`) and Baro (`01 33`), cleaning up `2A 04` + `2C 03`
+    + `10 01` on disconnect.
+  - Added explicit opt-in **`CAN5 50Hz`** checkbox (and MCP `can5: true` flag,
+    default `false`) for `LiveBase v2`: verifies `BLD1` (`0x0080BE60`), unlocks
+    App `0x27 03/04`, arms `0x0080BE70 = "CAN5"` (3.0 s TTL refreshed every
+    1.25 s), assembles and `seq`-deduplicates 5-frame bursts (`0x6A0..0x6A4`),
+    and clears `0x0080BE70` cleanly on disconnect or probe failure.
+  - Removed the artificial 20 ms `sample_interval` cap and permanent single-timeout
+    RAM channel lockout in fallback polling (raised timeout to 200 ms).
+  - Expanded both direct OpenPort and `MedgTuningLogAdapter` (live CSV follower)
+    to 18 MEDG9.8.1 channels while keeping the first 3 core signal IDs
+    (`medg_map_boost_psi`, `medg_global_knock_correction`,
+    `medg_cylinder_1_ignition`) as the default graph set and keeping 3-column
+    CSVs backward-compatible.
+  - Vehicle validation of LogNook's direct OpenPort streaming path remains
+    pending a connected car test (the underlying `0x2C+0x2A` ~15 Hz and `CAN5`
+    50 Hz raw / 15 Hz fresh wire protocols were live-verified on the 2011 Flex
+    via the laptop kit).
+
+- 2026-12-14: Added the **MEDG fast log** source. Follow a current laptop-kit CSV to
+  show measured manifold boost, global knock correction, and cylinder 1 delivered
+  ignition in the regular graphs and record them to a `.lognook` session. Each
+  channel uses its own observation timestamp. The kit logger owns OpenPort.
+  Vehicle validation of the new per-channel rates remains pending. See the
+  [MEDG tuning workflow](README.md#medg981-tuning-signals).
+  The native file picker is the operator's source-selection control. Agent Access
+  reads the connected samples and saved sessions through its existing log tools.
+
 - 2026-10-19: Source snapshot for the current version excludes the owner-supplied
   PIDs/CatalogV2 data pack and locally enriched PID SQLite database from Git
   publication, per docs/SUBARU_CATALOG.md. The enriched authoritative file remains

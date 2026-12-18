@@ -1,7 +1,8 @@
 use super::{connect_with_diagnostics, diagnose};
 use crate::AppState;
 use lognook_core::{
-    ConnectionCapabilities, DeviceDescriptor, J2534ProviderDiscovery, OpenPort2Adapter,
+    ConnectionCapabilities, DeviceDescriptor, J2534ProviderDiscovery, MEDG_TUNING_SIGNAL_IDS,
+    OpenPort2Adapter,
     available_openport2_providers_with_sinks as list_openport2_providers,
     identify_openport2_with_sinks as identify_openport2_device,
 };
@@ -81,6 +82,32 @@ pub async fn connect_openport2_ssm(
                     worker_path()?,
                     provider_id,
                 )))
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
+#[tauri::command]
+pub async fn connect_openport2_medg981(
+    state: State<'_, AppState>,
+    provider_id: String,
+    can5: Option<bool>,
+) -> Result<ConnectionCapabilities, String> {
+    let enable_can5 = can5.unwrap_or(false);
+    connect_with_diagnostics(
+        &state,
+        format!("openport2:medg981:{provider_id}"),
+        MEDG_TUNING_SIGNAL_IDS.map(str::to_owned).to_vec(),
+        |engine, ids| {
+            engine
+                .connect_adapter(
+                    Box::new(OpenPort2Adapter::new_medg981_with_can5(
+                        worker_path()?,
+                        provider_id,
+                        enable_can5,
+                    )),
+                    ids,
+                )
                 .map_err(|error| error.to_string())
         },
     )

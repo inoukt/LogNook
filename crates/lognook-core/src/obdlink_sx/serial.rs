@@ -16,33 +16,78 @@ const IO_TIMEOUT: Duration = Duration::from_millis(100);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MAX_RESPONSE_BYTES: usize = 4096;
 
-pub(super) trait PortIo: Read + Write + Send {}
+pub(super) trait PortIo: Read + Write + Send {
+    fn set_baud_rate(&mut self, _baud: u32) -> Result<(), String> {
+        Ok(())
+    }
+}
 impl<T: Read + Write + Send> PortIo for T {}
 
-struct SerialPortIo(Box<dyn serialport::SerialPort>);
+#[cfg(test)]
+trait BaudPortIo: Read + Write + Send {
+    fn set_baud_rate(&mut self, baud: u32) -> Result<(), String>;
+}
 
-impl Read for SerialPortIo {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buffer)
+enum ConnectedPort {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Mock(Box<dyn PortIo>),
+    #[cfg(test)]
+    MockBaud(Box<dyn BaudPortIo>),
+    Real(Box<dyn serialport::SerialPort>),
+}
+
+impl ConnectedPort {
+    fn set_baud_rate(&mut self, baud: u32) -> Result<(), String> {
+        match self {
+            Self::Mock(port) => port.set_baud_rate(baud),
+            #[cfg(test)]
+            Self::MockBaud(port) => BaudPortIo::set_baud_rate(port.as_mut(), baud),
+            Self::Real(port) => port
+                .set_baud_rate(baud)
+                .map_err(|error| error.to_string()),
+        }
     }
 }
 
-impl Write for SerialPortIo {
+impl Read for ConnectedPort {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Mock(port) => port.read(buffer),
+            #[cfg(test)]
+            Self::MockBaud(port) => port.read(buffer),
+            Self::Real(port) => port.read(buffer),
+        }
+    }
+}
+
+impl Write for ConnectedPort {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buffer)
+        match self {
+            Self::Mock(port) => port.write(buffer),
+            #[cfg(test)]
+            Self::MockBaud(port) => port.write(buffer),
+            Self::Real(port) => port.write(buffer),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        match self {
+            Self::Mock(port) => port.flush(),
+            #[cfg(test)]
+            Self::MockBaud(port) => port.flush(),
+            Self::Real(port) => port.flush(),
+        }
     }
 }
 
 pub(super) struct SerialTransport {
     port_name: String,
-    port: Option<Box<dyn PortIo>>,
+    port: Option<ConnectedPort>,
     pending: VecDeque<u8>,
     incomplete_response: Option<Vec<u8>>,
     incomplete_response_truncated: bool,
+    current_baud: u32,
+    baud_negotiation_enabled: bool,
     communication_sink: Option<CommunicationSink>,
 }
 
@@ -54,6 +99,8 @@ impl SerialTransport {
             pending: VecDeque::new(),
             incomplete_response: None,
             incomplete_response_truncated: false,
+            current_baud: BAUD_RATE,
+            baud_negotiation_enabled: false,
             communication_sink: None,
         }
     }
@@ -62,12 +109,24 @@ impl SerialTransport {
     pub(super) fn with_port(port_name: String, port: Box<dyn PortIo>) -> Self {
         Self {
             port_name,
-            port: Some(port),
+            port: Some(ConnectedPort::Mock(port)),
             pending: VecDeque::new(),
             incomplete_response: None,
             incomplete_response_truncated: false,
+            current_baud: BAUD_RATE,
+            baud_negotiation_enabled: false,
             communication_sink: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_port_baud_negotiation(
+        port_name: String,
+        port: Box<dyn PortIo>,
+    ) -> Self {
+        let mut transport = Self::with_port(port_name, port);
+        transport.baud_negotiation_enabled = true;
+        transport
     }
 
     pub(super) fn set_communication_sink(&mut self, sink: CommunicationSink) {
@@ -107,11 +166,177 @@ impl SerialTransport {
                     self.port_name
                 ))
             })?;
-        self.port = Some(Box::new(SerialPortIo(port)));
+        self.port = Some(ConnectedPort::Real(port));
+        self.pending.clear();
+        self.current_baud = BAUD_RATE;
+        self.baud_negotiation_enabled = true;
         Ok(())
     }
 
+    pub(super) fn set_baud_rate(&mut self, baud: u32) -> Result<(), String> {
+        let port = self
+            .port
+            .as_mut()
+            .ok_or_else(|| "OBDLink SX port is closed".to_owned())?;
+        port.set_baud_rate(baud)?;
+        self.current_baud = baud;
+        Ok(())
+    }
+
+    pub(super) fn negotiate_temporary_baud(&mut self) -> Result<(), LogNookError> {
+        if !self.baud_negotiation_enabled || self.current_baud != BAUD_RATE {
+            return Ok(());
+        }
+        for baud in [1_000_000u32, 500_000u32] {
+            let mut switched = false;
+            match self.try_temporary_baud(baud, &mut switched) {
+                Ok(()) => return Ok(()),
+                Err(()) => {
+                    if switched {
+                        self.recover_default_baud();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_temporary_baud(&mut self, baud: u32, switched: &mut bool) -> Result<(), ()> {
+        let accepted = self
+            .send_baud_switch_ack(baud, Duration::from_millis(300))
+            .map_err(|_| ())?;
+        if !accepted {
+            return Err(());
+        }
+        // STN1130 switches its UART immediately after emitting `OK\r` (after STBRT ~5 ms)
+        // and sends `>` at the new baud rate. Mark switched before changing host baud so
+        // any subsequent failure always attempts recovery.
+        *switched = true;
+        std::thread::sleep(Duration::from_millis(10));
+        self.set_baud_rate(baud).map_err(|_| ())?;
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = self.read_prompt_for_command(None, Duration::from_millis(150));
+        match self.command_with_timeout("STI", Duration::from_millis(200)) {
+            Ok(response) if response.contains("STN") => Ok(()),
+            _ => Err(()),
+        }
+    }
+
+    fn send_baud_switch_ack(
+        &mut self,
+        baud: u32,
+        timeout: Duration,
+    ) -> Result<bool, LogNookError> {
+        let command = format!("STSBR {baud}");
+        let started = Instant::now();
+        let port = self
+            .port
+            .as_mut()
+            .ok_or_else(|| LogNookError::new("OBDLink SX port is closed"))?;
+        let mut request = command.as_bytes().to_vec();
+        request.push(b'\r');
+        port.write_all(&request).map_err(|error| {
+            LogNookError::new(format!(
+                "Could not write to the OBDLink SX serial port: {error}"
+            ))
+        })?;
+        port.flush().map_err(|error| {
+            LogNookError::new(format!("Could not flush the OBDLink SX command: {error}"))
+        })?;
+        self.trace(
+            CommunicationDirection::Tx,
+            Some(&request),
+            started,
+            "sent",
+            None,
+        );
+
+        let deadline = Instant::now() + timeout;
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 64];
+        loop {
+            while let Some(byte) = self.pending.pop_front() {
+                response.push(byte);
+                if response_has_ok_line(&response) {
+                    return Ok(true);
+                }
+                if byte == b'>' {
+                    return Ok(false);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let read = self
+                .port
+                .as_mut()
+                .ok_or_else(|| LogNookError::new("OBDLink SX port is closed"))?
+                .read(&mut chunk);
+            match read {
+                Ok(0) => return Ok(false),
+                Ok(count) => {
+                    for (idx, &byte) in chunk[..count].iter().enumerate() {
+                        response.push(byte);
+                        if response_has_ok_line(&response) {
+                            self.pending.extend(&chunk[idx + 1..count]);
+                            return Ok(true);
+                        }
+                        if byte == b'>' {
+                            self.pending.extend(&chunk[idx + 1..count]);
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Ok(false);
+                    }
+                }
+                Err(error) => {
+                    return Err(LogNookError::new(format!(
+                        "Could not read from the OBDLink SX serial port: {error}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn recover_default_baud(&mut self) {
+        let _ = self.send_baud_switch_ack(BAUD_RATE, Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = self.set_baud_rate(BAUD_RATE);
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = self.read_prompt_for_command(None, Duration::from_millis(100));
+        self.pending.clear();
+        self.incomplete_response = None;
+        self.incomplete_response_truncated = false;
+        self.current_baud = BAUD_RATE;
+    }
+
+    pub(super) fn restore_default_baud(&mut self) {
+        if self.current_baud == BAUD_RATE || self.port.is_none() {
+            return;
+        }
+        let _ = self.send_baud_switch_ack(BAUD_RATE, Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = self.set_baud_rate(BAUD_RATE);
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = self.read_prompt_for_command(None, Duration::from_millis(100));
+        self.pending.clear();
+        self.current_baud = BAUD_RATE;
+    }
+
     pub(super) fn command(&mut self, command: &str) -> Result<String, LogNookError> {
+        self.command_with_timeout(command, RESPONSE_TIMEOUT)
+    }
+
+    fn command_with_timeout(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String, LogNookError> {
         let started = Instant::now();
         let port = self
             .port
@@ -120,18 +345,11 @@ impl SerialTransport {
         let mut request = command.as_bytes().to_vec();
         request.push(b'\r');
         let write_result = port
-            .write_all(command.as_bytes())
+            .write_all(&request)
             .map_err(|error| {
                 LogNookError::new(format!(
                     "Could not write to the OBDLink SX serial port: {error}"
                 ))
-            })
-            .and_then(|()| {
-                port.write_all(b"\r").map_err(|error| {
-                    LogNookError::new(format!(
-                        "Could not terminate the OBDLink SX command: {error}"
-                    ))
-                })
             })
             .and_then(|()| {
                 port.flush().map_err(|error| {
@@ -154,7 +372,7 @@ impl SerialTransport {
                 .as_deref(),
         );
         write_result?;
-        match self.read_prompt_for_command(Some(command)) {
+        match self.read_prompt_for_command(Some(command), timeout) {
             Ok(response) => {
                 self.trace(
                     CommunicationDirection::Rx,
@@ -198,11 +416,13 @@ impl SerialTransport {
     pub(super) fn close(&mut self) {
         self.port = None;
         self.pending.clear();
+        self.current_baud = BAUD_RATE;
+        self.baud_negotiation_enabled = false;
     }
 
     pub(super) fn read_prompt(&mut self) -> Result<String, LogNookError> {
         let started = Instant::now();
-        match self.read_prompt_for_command(None) {
+        match self.read_prompt_for_command(None, RESPONSE_TIMEOUT) {
             Ok(response) => {
                 self.trace(
                     CommunicationDirection::Rx,
@@ -243,10 +463,14 @@ impl SerialTransport {
         }
     }
 
-    fn read_prompt_for_command(&mut self, command: Option<&str>) -> Result<Vec<u8>, LogNookError> {
+    fn read_prompt_for_command(
+        &mut self,
+        command: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, LogNookError> {
         self.incomplete_response = None;
         self.incomplete_response_truncated = false;
-        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut response = Vec::new();
         let mut chunk = [0_u8; 128];
 
@@ -530,4 +754,211 @@ pub fn available_obdlink_sx_ports() -> Result<Vec<String>, LogNookError> {
         .collect();
     matches.sort();
     Ok(matches)
+}
+
+fn response_has_ok_line(response: &[u8]) -> bool {
+    response
+        .windows(3)
+        .any(|w| w == b"OK\r" || w == b"OK\n")
+}
+
+#[cfg(test)]
+mod baud_negotiation_tests {
+    use super::{PortIo, SerialTransport};
+    use std::{
+        io::{self, Cursor, Read, Write},
+        sync::{Arc, Mutex},
+    };
+
+    struct ScriptedPort {
+        input: Cursor<Vec<u8>>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedPort {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for ScriptedPort {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.written.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn transport_for(transcript: &[u8]) -> (SerialTransport, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let port = ScriptedPort {
+            input: Cursor::new(transcript.to_vec()),
+            written: written.clone(),
+        };
+        let transport = SerialTransport::with_port_baud_negotiation(
+            "COM9".into(),
+            Box::new(port) as Box<dyn PortIo>,
+        );
+        (transport, written)
+    }
+
+    #[test]
+    fn stsbr_success_verifies_sti_and_restores_115200() {
+        let (mut transport, written) = transport_for(
+            b"STSBR 1000000\rOK\r\r>STI\rSTN1130 v5.10.1\r\r>STSBR 115200\rOK\r\r>",
+        );
+
+        transport.negotiate_temporary_baud().unwrap();
+
+        assert_eq!(&*written.lock().unwrap(), b"STSBR 1000000\rSTI\r");
+        transport.restore_default_baud();
+        assert_eq!(
+            &*written.lock().unwrap(),
+            b"STSBR 1000000\rSTI\rSTSBR 115200\r"
+        );
+        let written_len = written.lock().unwrap().len();
+        transport.restore_default_baud();
+        assert_eq!(written.lock().unwrap().len(), written_len);
+    }
+
+    #[test]
+    fn stsbr_failure_reverts_cleanly_to_115200() {
+        let (mut transport, written) = transport_for(
+            b"STSBR 1000000\rOK\r\r>STI\rUNKNOWN\r\r>STSBR 115200\rOK\r\r>STSBR 500000\r?\r\r>",
+        );
+
+        transport.negotiate_temporary_baud().unwrap();
+
+        assert_eq!(
+            &*written.lock().unwrap(),
+            b"STSBR 1000000\rSTI\rSTSBR 115200\rSTSBR 500000\r"
+        );
+        let written_len = written.lock().unwrap().len();
+        transport.restore_default_baud();
+        assert_eq!(written.lock().unwrap().len(), written_len);
+    }
+
+    #[test]
+    fn stsbr_switches_host_baud_after_ok_before_reading_new_baud_prompt() {
+        struct HardwareStsbrPort {
+            baud: u32,
+            pending_rx: Vec<u8>,
+            written: Arc<Mutex<Vec<(u32, Vec<u8>)>>>,
+        }
+
+        impl Read for HardwareStsbrPort {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pending_rx.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "waiting for baud switch"));
+                }
+                let n = buf.len().min(self.pending_rx.len());
+                buf[..n].copy_from_slice(&self.pending_rx[..n]);
+                self.pending_rx.drain(..n);
+                Ok(n)
+            }
+        }
+
+        impl Write for HardwareStsbrPort {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.written.lock().unwrap().push((self.baud, bytes.to_vec()));
+                if bytes == b"STSBR 1000000\r" && self.baud == 115_200 {
+                    // Real STN1130 emits OK\r at old baud ONLY — `>` comes only after host switches!
+                    self.pending_rx.extend_from_slice(b"OK\r");
+                } else if bytes == b"STI\r" && self.baud == 1_000_000 {
+                    self.pending_rx.extend_from_slice(b"STN1130 v5.10.1\r\r>");
+                } else if bytes == b"STSBR 115200\r" && self.baud == 1_000_000 {
+                    self.pending_rx.extend_from_slice(b"OK\r");
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+
+        impl super::BaudPortIo for HardwareStsbrPort {
+            fn set_baud_rate(&mut self, baud: u32) -> Result<(), String> {
+                self.baud = baud;
+                // Now that host switched baud, STN1130's `>` prompt is visible!
+                self.pending_rx.extend_from_slice(b"\r>");
+                Ok(())
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let port = HardwareStsbrPort {
+            baud: 115_200,
+            pending_rx: Vec::new(),
+            written: written.clone(),
+        };
+        let mut transport = SerialTransport::new("COM9".into());
+        transport.port = Some(super::ConnectedPort::MockBaud(Box::new(port)));
+        transport.baud_negotiation_enabled = true;
+        transport.negotiate_temporary_baud().unwrap();
+        transport.restore_default_baud();
+
+        let log = written.lock().unwrap();
+        assert_eq!(
+            log.as_slice(),
+            &[
+                (115_200, b"STSBR 1000000\r".to_vec()),
+                (1_000_000, b"STI\r".to_vec()),
+                (1_000_000, b"STSBR 115200\r".to_vec()),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod single_write_tests {
+    use super::{PortIo, SerialTransport};
+    use std::{
+        collections::VecDeque,
+        io::{self, Read, Write},
+        sync::{Arc, Mutex},
+    };
+
+    struct CountingPort {
+        incoming: VecDeque<u8>,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Read for CountingPort {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.incoming.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no reply"));
+            }
+            let count = buffer.len().min(self.incoming.len());
+            for byte in &mut buffer[..count] {
+                *byte = self.incoming.pop_front().unwrap();
+            }
+            Ok(count)
+        }
+    }
+
+    impl Write for CountingPort {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sx_command_writes_command_and_terminator_in_one_call() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let port = CountingPort {
+            incoming: b"010C\r41 0C 1A F8\r>".iter().copied().collect(),
+            writes: writes.clone(),
+        };
+        let mut transport =
+            SerialTransport::with_port("COM9".into(), Box::new(port) as Box<dyn PortIo>);
+        assert!(transport.command("010C").unwrap().ends_with('>'));
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0], b"010C\r");
+    }
 }

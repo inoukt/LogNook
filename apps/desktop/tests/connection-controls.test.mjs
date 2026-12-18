@@ -3,6 +3,20 @@ import test from "node:test";
 
 const controls = await import("../src/connectionControls.ts").catch(() => null);
 
+test("OpenPort MEDG981 connects with the default tuning channels after Identify", () => {
+  const state = {
+    busy: false, recording: false, replaying: false, hasSignals: false,
+    sxPort: "", sxIdentityMatches: false, openPortProvider: "opta",
+    openPortIdentityMatches: true, openPortMode: "medg981",
+    bluetoothAddress: "", bluetoothIdentityMatches: false,
+  };
+  assert.deepEqual(controls.connectionControlState("openport2", state), {
+    identifyDisabled: false, connectDisabled: false, connectLabel: "Connect MEDG9.8.1",
+  });
+  assert.equal(controls.connectionControlState("openport2", { ...state, openPortIdentityMatches: false }).connectDisabled, true);
+  assert.equal(controls.connectionControlState("openport2", { ...state, recording: true }).connectDisabled, true);
+});
+
 test("profile standby connects without a preselected polling set while preserving other guards", () => {
   const state = {
     busy: false, recording: false, replaying: false, hasSignals: false,
@@ -212,4 +226,20 @@ test("simulator connect does not depend on hardware identity", () => {
   });
   assert.equal(state.identifyDisabled, true);
   assert.equal(state.connectDisabled, false);
+});
+
+test("MEDG fast log opens a capture without an adapter or preselected signals", () => {
+  const state = {
+    busy: false, recording: false, replaying: false, hasSignals: false,
+    sxPort: "", sxIdentityMatches: false, openPortProvider: "",
+    openPortIdentityMatches: false, bluetoothAddress: "", bluetoothIdentityMatches: false,
+  };
+  assert.equal(controls.adapterLabel("medg_tuning_log"), "MEDG fast log");
+  const available = controls.connectionControlState("medg_tuning_log", state);
+  assert.equal(available.connectLabel, "Follow MEDG live CSV");
+  assert.equal(available.connectDisabled, false);
+  assert.equal(available.identifyDisabled, true);
+  for (const key of ["busy", "recording", "replaying"]) {
+    assert.equal(controls.connectionControlState("medg_tuning_log", { ...state, [key]: true }).connectDisabled, true);
+  }
 });

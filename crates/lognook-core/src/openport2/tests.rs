@@ -6,8 +6,9 @@ use crate::{
     ResearchTestRequest, ResearchTestResult, Sample, SignalDefinition, standard_obd_signals,
 };
 use lognook_j2534_protocol::{
-    J2534Identity, J2534Provider, Mode01Payload, Mode09Failure, Mode09MalformedFrame,
-    Mode09Payload, Mode09Response, OemCandidateFailure, OemCandidatePayload,
+    J2534Identity, J2534Provider, Medg981Read, Mode01BatchGroupResponse, Mode01Payload,
+    Mode09Failure, Mode09MalformedFrame, Mode09Payload, Mode09Response, OemCandidateFailure,
+    OemCandidatePayload,
     OemCandidateRequestKind, StandardDtcFailure, StandardDtcMalformedFrame, StandardDtcPayload,
     StandardDtcResponse, StandardDtcService, SubaruSsmReadPayload, WorkerErrorKind, WorkerRequest,
     WorkerResponse,
@@ -74,6 +75,314 @@ fn connected() -> WorkerResponse {
     WorkerResponse::Connected {
         identity: identity(),
     }
+}
+
+#[test]
+fn native_medg_samples_use_measured_values_and_skip_an_unavailable_channel() {
+    use Medg981Read::{Baro, Ignition, Knock, Map};
+    use crate::MEDG_CORE_SIGNAL_IDS;
+
+    let data = |item, data: &[u8]| Ok(WorkerResponse::Medg981Data { item, data: data.to_vec() });
+    let (session, state) = FakeSession::new([
+        Ok(connected()),
+        data(Baro, &[100]),
+        data(Map, &[142]),
+        data(Knock, &(-2.25_f32).to_be_bytes()),
+        data(Ignition, &14.5_f32.to_be_bytes()),
+        data(Map, &[145]),
+        Ok(WorkerResponse::Error { kind: WorkerErrorKind::NoResponse, message: "fixture".into() }),
+        data(Ignition, &13.0_f32.to_be_bytes()),
+        Ok(WorkerResponse::Disconnected),
+    ]);
+    let mut adapter = OpenPort2Adapter::new_medg981(PathBuf::new(), "fixture".into())
+        .with_session(Box::new(session));
+    let capabilities = adapter.connect().unwrap();
+    let core_signals: Vec<_> = capabilities
+        .supported_signals
+        .iter()
+        .filter(|s| MEDG_CORE_SIGNAL_IDS.contains(&s.id.as_str()))
+        .cloned()
+        .collect();
+    assert!(capabilities.read_only && capabilities.protocol.starts_with("MEDG9.8.1"));
+    assert_eq!(adapter.sample_interval(), Duration::ZERO);
+    let first = adapter.read_samples(&core_signals).unwrap();
+    assert_eq!(first.iter().map(|s| s.signal_id.as_str()).collect::<Vec<_>>(), MEDG_CORE_SIGNAL_IDS);
+    assert!((first[0].value - 42.0 * 0.145038).abs() < 1e-9);
+    assert_eq!(first[0].raw_bytes.as_deref(), Some([142, 100].as_slice()));
+    assert_eq!((first[1].value, first[2].value), (-2.25, 14.5));
+    let second = adapter.read_samples(&core_signals).unwrap();
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[1].signal_id, MEDG_CORE_SIGNAL_IDS[2]);
+    assert!(second[1].elapsed_ns >= first[2].elapsed_ns);
+    adapter.disconnect();
+    let expected_reads = [Baro, Map, Knock, Ignition, Map, Knock, Ignition]
+        .map(|item| WorkerRequest::ReadMedg981 { item });
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(
+        requests[0],
+        WorkerRequest::ConnectMedg981 {
+            provider_id: "fixture".into(),
+            can5: false,
+        }
+    );
+    assert_eq!(&requests[1..8], &expected_reads);
+    assert_eq!(requests[8], WorkerRequest::Disconnect);
+}
+
+#[test]
+fn native_medg_periodic_2a_streams_all_18_signals_and_interleaves_boost() {
+    use lognook_j2534_protocol::{Medg981CanFrame, Medg981Transport};
+
+    let mut did00 = vec![0x00];
+    did00.extend_from_slice(&3500.0_f32.to_be_bytes());
+    did00.extend_from_slice(&[1, 7, 0]);
+    let frame_f32 = |arb_id: u32, pid_lo: u8, val: f32| {
+        let mut data = vec![pid_lo];
+        data.extend_from_slice(&val.to_be_bytes());
+        Medg981CanFrame { arb_id, data }
+    };
+    let batch = vec![
+        Medg981CanFrame { arb_id: 0x6A0, data: did00 },
+        frame_f32(0x6A0, 0x01, -1.75),
+        frame_f32(0x6A1, 0x02, 15.5),
+        frame_f32(0x6A0, 0x03, 0.82),
+        frame_f32(0x6A0, 0x04, 1820.0),
+        frame_f32(0x6A0, 0x05, 0.72),
+        frame_f32(0x6A0, 0x06, -12.5),
+        frame_f32(0x6A0, 0x07, 580.0),
+        frame_f32(0x6A0, 0x08, 62.5),
+        frame_f32(0x6A0, 0x09, 188.0),
+        frame_f32(0x6A0, 0x0A, 118.0),
+        frame_f32(0x6A0, 0x0B, 56.0),
+        frame_f32(0x6A0, 0x0C, 1850.0),
+        frame_f32(0x6A0, 0x0D, 0.80),
+    ];
+    let (session, state) = FakeSession::new([
+        Ok(WorkerResponse::Medg981Connected {
+            identity: identity(),
+            transport: Medg981Transport::Periodic2a,
+        }),
+        Ok(WorkerResponse::Medg981Data { item: Medg981Read::Baro, data: vec![100] }),
+        Ok(WorkerResponse::Medg981Batch {
+            transport: Medg981Transport::Periodic2a,
+            frames: batch,
+        }),
+        Ok(WorkerResponse::Medg981Data { item: Medg981Read::Map, data: vec![190] }),
+        Ok(WorkerResponse::Disconnected),
+    ]);
+    let mut adapter = OpenPort2Adapter::new_medg981(PathBuf::new(), "fixture".into())
+        .with_session(Box::new(session));
+    let caps = adapter.connect().unwrap();
+    assert!(caps.read_only);
+    assert!(caps.protocol.contains("0x2C+0x2A"));
+    assert_eq!(caps.supported_signals.len(), 18);
+    let samples = adapter.read_samples(&caps.supported_signals).unwrap();
+    assert_eq!(samples.len(), 18);
+    let by_id: std::collections::HashMap<_, _> =
+        samples.iter().map(|s| (s.signal_id.as_str(), s.value)).collect();
+    assert!((by_id["medg_map_boost_psi"] - 90.0 * 0.145038).abs() < 1e-6);
+    assert_eq!(by_id["medg_global_knock_correction"], -1.75);
+    assert_eq!(by_id["medg_cylinder_1_ignition"], 15.5);
+    assert_eq!(by_id["medg_rpm"], 3500.0);
+    assert_eq!(by_id["medg_act_f"], 118.0);
+    assert_eq!(by_id["medg_tr_reason"], 7.0);
+    assert!((by_id["medg_tip_des_boost_psi"] - (56.0 - 29.53) * 0.491154).abs() < 1e-5);
+    adapter.disconnect();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(
+        requests[0],
+        WorkerRequest::ConnectMedg981 {
+            provider_id: "fixture".into(),
+            can5: false,
+        }
+    );
+}
+
+#[test]
+fn native_medg_can5_assembles_bursts_deduplicates_seq_and_decodes_18_signals() {
+    use lognook_j2534_protocol::{Medg981CanFrame, Medg981Transport};
+
+    let make_burst = |seq: u8| {
+        vec![
+            Medg981CanFrame {
+                arb_id: 0x6A0,
+                data: [
+                    seq,
+                    0x01, // gear_pn=1
+                    (4200_u16 >> 8) as u8,
+                    (4200_u16 & 0xFF) as u8,
+                    (580_u16 >> 8) as u8, // tip_des = 58.0 inHg
+                    (580_u16 & 0xFF) as u8,
+                    0,
+                    0,
+                ]
+                .to_vec(),
+            },
+            Medg981CanFrame {
+                arb_id: 0x6A1,
+                data: [
+                    seq,
+                    2 << 2, // cyl_cut = 2
+                    ((145_i16) >> 8) as u8, // spark = 14.5
+                    (145_i16 & 0xFF) as u8,
+                    ((-250_i16) >> 8) as u8, // knock = -2.50
+                    ((-250_i16) & 0xFF) as u8,
+                    (825_u16 >> 8) as u8, // lambda_act = 0.825
+                    (825_u16 & 0xFF) as u8,
+                ]
+                .to_vec(),
+            },
+            Medg981CanFrame {
+                arb_id: 0x6A2,
+                data: [
+                    seq,
+                    7, // tr_reason = 7
+                    (1750_u16 >> 8) as u8,
+                    (1750_u16 & 0xFF) as u8,
+                    (6500_i16 >> 8) as u8, // wgdc = 0.65
+                    (6500_i16 & 0xFF) as u8,
+                    (800_u16 >> 8) as u8, // lambda_wot = 0.80
+                    (800_u16 & 0xFF) as u8,
+                ]
+                .to_vec(),
+            },
+            Medg981CanFrame {
+                arb_id: 0x6A3,
+                data: [
+                    seq,
+                    0,
+                    (5900_i16 >> 8) as u8, // pedal = 590.0
+                    (5900_i16 & 0xFF) as u8,
+                    (6525_u16 >> 8) as u8, // vss = 65.25 mph
+                    (6525_u16 & 0xFF) as u8,
+                    ((-115_i16) >> 8) as u8, // vct_des = -11.5
+                    ((-115_i16) & 0xFF) as u8,
+                ]
+                .to_vec(),
+            },
+            Medg981CanFrame {
+                arb_id: 0x6A4,
+                data: [
+                    seq,
+                    205, // ect = 185 F
+                    162, // act = 122 F
+                    0,
+                    (1800_u16 >> 8) as u8, // rail_des = 1800 psi
+                    (1800_u16 & 0xFF) as u8,
+                    0,
+                    0,
+                ]
+                .to_vec(),
+            },
+        ]
+    };
+
+    let mut duplicate_batch = make_burst(0x19);
+    duplicate_batch.extend(make_burst(0x19)); // same seq must be deduplicated!
+    let (session, state) = FakeSession::new([
+        Ok(WorkerResponse::Medg981Connected {
+            identity: identity(),
+            transport: Medg981Transport::Can5,
+        }),
+        Ok(WorkerResponse::Medg981Data { item: Medg981Read::Baro, data: vec![99] }),
+        Ok(WorkerResponse::Medg981Batch {
+            transport: Medg981Transport::Can5,
+            frames: duplicate_batch,
+        }),
+        Ok(WorkerResponse::Medg981Data { item: Medg981Read::Map, data: vec![199] }),
+        Ok(WorkerResponse::Disconnected),
+    ]);
+    let mut adapter = OpenPort2Adapter::new_medg981_with_can5(PathBuf::new(), "fixture".into(), true)
+        .with_session(Box::new(session));
+    let caps = adapter.connect().unwrap();
+    assert!(!caps.read_only);
+    assert!(caps.protocol.contains("CAN5"));
+    let samples = adapter.read_samples(&caps.supported_signals).unwrap();
+    assert_eq!(samples.len(), 18, "duplicate CAN5 seq must be dropped, emitting 17 CAN5 + 1 MAP boost");
+    let by_id: std::collections::HashMap<_, _> =
+        samples.iter().map(|s| (s.signal_id.as_str(), s.value)).collect();
+    assert_eq!(by_id["medg_rpm"], 4200.0);
+    assert_eq!(by_id["medg_global_knock_correction"], -2.5);
+    assert_eq!(by_id["medg_cylinder_1_ignition"], 14.5);
+    assert_eq!(by_id["medg_lambda_act"], 0.825);
+    assert_eq!(by_id["medg_wgdc"], 0.65);
+    assert_eq!(by_id["medg_ect_f"], 185.0);
+    assert_eq!(by_id["medg_act_f"], 122.0);
+    assert_eq!(by_id["medg_cyl_cut"], 2.0);
+    assert_eq!(by_id["medg_gear_pn"], 1.0);
+    assert!((by_id["medg_map_boost_psi"] - 100.0 * 0.145038).abs() < 1e-6);
+    adapter.disconnect();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(
+        requests[0],
+        WorkerRequest::ConnectMedg981 {
+            provider_id: "fixture".into(),
+            can5: true,
+        }
+    );
+}
+
+#[test]
+fn native_medg_samples_reach_the_shared_recording_pipeline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MedgWorker(Arc<AtomicBool>);
+
+    impl WorkerSession for MedgWorker {
+        fn request(&mut self, request: WorkerRequest) -> Result<WorkerResponse, crate::LogNookError> {
+            match request {
+                WorkerRequest::ConnectMedg981 { .. } => Ok(connected()),
+                WorkerRequest::ReadMedg981 { .. } if !self.0.load(Ordering::Acquire) => {
+                    Ok(WorkerResponse::Error {
+                        kind: WorkerErrorKind::NoResponse,
+                        message: "fixture is waiting for recording".into(),
+                    })
+                }
+                WorkerRequest::ReadMedg981 { item } => {
+                    let data = match item {
+                        Medg981Read::Map => vec![150],
+                        Medg981Read::Baro => vec![98],
+                        Medg981Read::Knock => (-1.5_f32).to_be_bytes().to_vec(),
+                        Medg981Read::Ignition => 16.0_f32.to_be_bytes().to_vec(),
+                    };
+                    Ok(WorkerResponse::Medg981Data { item, data })
+                }
+                WorkerRequest::Disconnect => Ok(WorkerResponse::Disconnected),
+                other => panic!("unexpected native MEDG request: {other:?}"),
+            }
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    let path = std::env::temp_dir().join(format!("lognook-native-medg-{}.lognook", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (send, receive) = mpsc::channel();
+    let mut engine = LogNookEngine::new(move |event| { let _ = send.send(event); });
+    let ids = crate::MEDG_CORE_SIGNAL_IDS.map(str::to_owned);
+    let ready = Arc::new(AtomicBool::new(false));
+    engine.connect_adapter(
+        Box::new(OpenPort2Adapter::new_medg981(PathBuf::new(), "fixture".into()).with_session(Box::new(MedgWorker(ready.clone())))),
+        &ids,
+    ).unwrap();
+    engine.start_recording(&path).unwrap();
+    ready.store(true, Ordering::Release);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut emitted = std::collections::HashMap::new();
+    while ids.iter().any(|id| emitted.get(id).copied().unwrap_or(0) < 2) {
+        match receive.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap() {
+            EngineEvent::Sample(sample) => *emitted.entry(sample.signal_id).or_insert(0) += 1,
+            EngineEvent::Error(message) => panic!("live MEDG recording failed: {message}"),
+            _ => {}
+        }
+    }
+    engine.stop_recording().unwrap();
+    engine.disconnect().unwrap();
+    let recording = crate::read_recording(&path).unwrap();
+    assert!(ids.iter().all(|id| recording.samples.iter().any(|sample| sample.signal_id == *id)));
+    assert!(recording.samples.iter().all(|sample| sample.ecu_id.as_deref() == Some("7E8")));
+    std::fs::remove_file(path).unwrap();
 }
 
 fn payload(ecu_id: &str, bytes: &[u8]) -> Mode01Payload {
@@ -583,11 +892,20 @@ fn one_bad_pid_keeps_good_openport_samples_in_the_same_poll() {
     let (mut adapter, _) = adapter([
         Ok(connected()),
         Ok(discovery()),
-        Ok(WorkerResponse::Mode01Responses {
-            responses: vec![payload("7E8", &[0x41, 0x0C, 0x1A, 0xF8])],
+        Ok(WorkerResponse::Mode01BatchResponses {
+            groups: vec![Mode01BatchGroupResponse::Payloads {
+                responses: vec![payload("7E8", &[0x41, 0x0C, 0x1A, 0xF8])],
+            }],
         }),
-        Ok(WorkerResponse::Mode01Responses {
-            responses: vec![payload("7E8", &[0x7F, 0x01, 0x12])],
+        Ok(WorkerResponse::Mode01BatchResponses {
+            groups: vec![
+                Mode01BatchGroupResponse::Payloads {
+                    responses: vec![payload("7E8", &[0x41, 0x0C, 0x1A, 0xF8])],
+                },
+                Mode01BatchGroupResponse::Payloads {
+                    responses: vec![payload("7E8", &[0x7F, 0x01, 0x12])],
+                },
+            ],
         }),
         Ok(WorkerResponse::Disconnected),
     ]);
@@ -711,8 +1029,11 @@ impl WorkerSession for ProgressSession {
             WorkerRequest::Identify { .. } => "version_read",
             WorkerRequest::Connect { .. } => "filter_setup",
             WorkerRequest::ConnectSubaruSsm { .. } => "filter_setup",
+            WorkerRequest::ConnectMedg981 { .. } => "medg_strategy_verification",
+            WorkerRequest::ReadMedg981 { .. } => "medg_read",
+            WorkerRequest::DrainMedg981 { .. } => "medg_drain",
             WorkerRequest::DiscoverMode01 => "mode01_discovery",
-            WorkerRequest::ReadMode01 { .. } => "pid_read",
+            WorkerRequest::ReadMode01 { .. } | WorkerRequest::ReadMode01Batch { .. } => "pid_read",
             WorkerRequest::ReadMode09 { .. } => "mode09_identity_read",
             WorkerRequest::ReadMode06 { .. } => "mode06_read",
             WorkerRequest::ReadStandardDtc { service } if *service == StandardDtcService::Clear => {
@@ -1850,4 +2171,136 @@ fn mode06_negative_and_wrong_worker_type_do_not_become_positive_data() {
         assert!(report.reads[0].values.is_empty());
     }
     adapter.disconnect();
+}
+
+#[test]
+fn multi_pid_probe_reads_six_pids_in_one_batch_request() {
+    let signals = standard_obd_signals()
+        .into_iter()
+        .filter(|signal| {
+            matches!(
+                signal.id.as_str(),
+                "engine_rpm"
+                    | "coolant_temp"
+                    | "intake_temp"
+                    | "throttle_pos"
+                    | "vehicle_speed"
+                    | "fuel_system_status"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(signals.len(), 6);
+    let shared_payload = [
+        0x41, 0x0C, 0x1A, 0xF8, 0x05, 0x7A, 0x0F, 0x50, 0x11, 0x80, 0x0D, 0x40, 0x03, 0x02,
+        0x00,
+    ];
+    let (mut adapter, state) = adapter([
+        Ok(connected()),
+        Ok(WorkerResponse::Mode01Responses {
+            responses: vec![payload("7E8", &[0x41, 0x00, 0x28, 0x1A, 0x80, 0x00])],
+        }),
+        Ok(WorkerResponse::Mode01BatchResponses {
+            groups: vec![Mode01BatchGroupResponse::Payloads {
+                responses: vec![payload("7E8", &shared_payload)],
+            }],
+        }),
+        Ok(WorkerResponse::Disconnected),
+    ]);
+    adapter.connect().unwrap();
+    let samples = adapter.read_samples(&signals).unwrap();
+    assert_eq!(samples.len(), 6);
+    let rpm_sample = samples
+        .iter()
+        .find(|sample| sample.signal_id == "engine_rpm")
+        .unwrap();
+    assert_eq!(rpm_sample.value, 1726.0);
+    assert_eq!(
+        rpm_sample.raw_bytes.as_deref(),
+        Some(&[0x41, 0x0C, 0x1A, 0xF8][..])
+    );
+    assert_eq!(rpm_sample.ecu_id.as_deref(), Some("7E8"));
+    adapter.disconnect();
+    let requests = state.requests.lock().unwrap();
+    assert_eq!(
+        requests[0],
+        WorkerRequest::Connect {
+            provider_id: "opta".into()
+        }
+    );
+    assert_eq!(requests[1], WorkerRequest::DiscoverMode01);
+    assert_eq!(
+        requests[2],
+        WorkerRequest::ReadMode01Batch {
+            groups: vec![vec![0x0C, 0x05, 0x0F, 0x11, 0x0D, 0x03]],
+        }
+    );
+    assert_eq!(requests[3], WorkerRequest::Disconnect);
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn multi_pid_probe_rejection_falls_back_to_single_pid_groups_in_one_batch() {
+    for probe in [
+        Mode01BatchGroupResponse::Payloads {
+            responses: vec![payload("7E8", &[0x7F, 0x01, 0x12])],
+        },
+        Mode01BatchGroupResponse::Payloads {
+            responses: vec![payload("7E8", &[0x41, 0x0C, 0x1A, 0xF8])],
+        },
+        Mode01BatchGroupResponse::Error {
+            kind: WorkerErrorKind::NoResponse,
+            message: "No response for standard Mode 01 PID 0C after 250 ms".into(),
+        },
+    ] {
+        let (mut adapter, state) = adapter([
+            Ok(connected()),
+            Ok(discovery()),
+            Ok(WorkerResponse::Mode01BatchResponses {
+                groups: vec![probe],
+            }),
+            Ok(WorkerResponse::Mode01BatchResponses {
+                groups: vec![
+                    Mode01BatchGroupResponse::Payloads {
+                        responses: vec![payload("7E8", &[0x41, 0x0C, 0x1A, 0xF8])],
+                    },
+                    Mode01BatchGroupResponse::Payloads {
+                        responses: vec![payload("7E8", &[0x41, 0x05, 0x7A])],
+                    },
+                ],
+            }),
+            Ok(WorkerResponse::Disconnected),
+        ]);
+        adapter.connect().unwrap();
+        let samples = adapter.read_samples(&[rpm(), coolant()]).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.signal_id == "engine_rpm" && sample.value == 1726.0)
+        );
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.signal_id == "coolant_temp" && sample.value == 82.0)
+        );
+        adapter.disconnect();
+        let requests = state.requests.lock().unwrap();
+        let batches = requests
+            .iter()
+            .filter(|request| matches!(request, WorkerRequest::ReadMode01Batch { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batches,
+            vec![
+                WorkerRequest::ReadMode01Batch {
+                    groups: vec![vec![0x0C, 0x05]],
+                },
+                WorkerRequest::ReadMode01Batch {
+                    groups: vec![vec![0x0C], vec![0x05]],
+                },
+            ]
+        );
+        assert_eq!(requests.last(), Some(&WorkerRequest::Disconnect));
+    }
 }

@@ -15,7 +15,11 @@ use nusb::{
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -27,6 +31,10 @@ const CAN_ERR_FLAG: u32 = 0x2000_0000;
 const FEATURE_LISTEN_ONLY: u32 = 1;
 const FEATURE_BERR_REPORTING: u32 = 1 << 12;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
+const RX_QUEUE_DEPTH: usize = 8;
+const RX_CHANNEL_CAPACITY: usize = 1024;
+const RX_POLL_TIMEOUT: Duration = Duration::from_millis(10);
+const READER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CandlelightError {
@@ -562,18 +570,203 @@ pub struct CandlelightIdentity {
     pub timing: GsUsbTimingConstants,
 }
 
+#[derive(Default)]
+struct PendingTx {
+    frames: BTreeMap<u32, CanFrame>,
+    next_echo: u32,
+}
+
+impl PendingTx {
+    fn allocate(&mut self) -> Option<u32> {
+        if self.frames.len() >= 10 {
+            return None;
+        }
+        while self.next_echo == RX_ECHO_ID || self.frames.contains_key(&self.next_echo) {
+            self.next_echo = self.next_echo.wrapping_add(1);
+        }
+        let echo_id = self.next_echo;
+        self.next_echo = self.next_echo.wrapping_add(1);
+        Some(echo_id)
+    }
+}
+
+struct RxShared {
+    channel: u8,
+    started_at: Instant,
+    tx: Arc<Mutex<PendingTx>>,
+    stopped: AtomicBool,
+    overflowed: AtomicU64,
+}
+
+struct RxFeed {
+    receiver: mpsc::Receiver<Result<GsUsbFrame, CandlelightError>>,
+    shared: Arc<RxShared>,
+}
+
+struct ReaderThread {
+    shared: Arc<RxShared>,
+    done: mpsc::Receiver<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ReaderThread {
+    fn spawn(
+        shared: Arc<RxShared>,
+        run: impl FnOnce(Arc<RxShared>) + Send + 'static,
+    ) -> Result<Self, CandlelightError> {
+        let (done_tx, done) = mpsc::channel();
+        let thread_shared = shared.clone();
+        let join = thread::Builder::new()
+            .name("candlelight-rx".into())
+            .spawn(move || {
+                run(thread_shared);
+                let _ = done_tx.send(());
+            })
+            .map_err(|error| CandlelightError::Worker(error.to_string()))?;
+        Ok(Self {
+            shared,
+            done,
+            join: Some(join),
+        })
+    }
+
+    /// Signal the reader to stop and join it within a bounded timeout.
+    fn stop(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        self.shared.stopped.store(true, Ordering::Release);
+        if self.done.recv_timeout(READER_STOP_TIMEOUT).is_ok() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ReaderThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+enum RxEnqueue {
+    Enqueued,
+    Dropped,
+    Closed,
+}
+
+fn enqueue_rx_event(
+    sender: &mpsc::SyncSender<Result<GsUsbFrame, CandlelightError>>,
+    overflowed: &AtomicU64,
+    event: Result<GsUsbFrame, CandlelightError>,
+) -> RxEnqueue {
+    match sender.try_send(event) {
+        Ok(()) => RxEnqueue::Enqueued,
+        Err(mpsc::TrySendError::Full(_)) => {
+            overflowed.fetch_add(1, Ordering::Relaxed);
+            RxEnqueue::Dropped
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => RxEnqueue::Closed,
+    }
+}
+
+fn decode_received_frame(
+    raw: &[u8],
+    channel: u8,
+    started_at: Instant,
+    wall_time_unix_ns: i64,
+    pending_tx: &Mutex<PendingTx>,
+) -> Result<GsUsbFrame, CandlelightError> {
+    let elapsed = started_at.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+    if raw.len() >= 12 && raw[9] != channel {
+        return Err(protocol("GS_USB reply belongs to another CAN channel").with_raw(raw));
+    }
+    let mut decoded = decode_frame(raw, elapsed, wall_time_unix_ns)?;
+    if decoded.echo_id != RX_ECHO_ID {
+        let mut pending = pending_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original = pending.frames.remove(&decoded.echo_id).ok_or_else(|| {
+            protocol("Unexpected GS_USB TX echo ID").with_raw(raw)
+        })?;
+        // Only echo_id identifies a TX confirmation in GS_USB; Linux does not
+        // require echoed CAN ID or payload. Restore the submitted frame.
+        decoded.frame.can_id = original.can_id;
+        decoded.frame.extended = original.extended;
+        decoded.frame.data = original.data;
+    }
+    Ok(decoded)
+}
+
+fn run_usb_rx_reader(
+    mut input: Endpoint<Bulk, In>,
+    shared: Arc<RxShared>,
+    sender: mpsc::SyncSender<Result<GsUsbFrame, CandlelightError>>,
+) {
+    let packet_size = 20usize.div_ceil(input.max_packet_size()) * input.max_packet_size();
+    while input.pending() < RX_QUEUE_DEPTH {
+        input.submit(Buffer::new(packet_size));
+    }
+    while !shared.stopped.load(Ordering::Acquire) {
+        let Some(completion) = input.wait_next_complete(RX_POLL_TIMEOUT) else {
+            continue;
+        };
+        let raw_len = completion.actual_len.min(completion.buffer.len());
+        let raw = &completion.buffer[..raw_len];
+        let outcome = match completion.status {
+            Ok(()) => match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(duration) => {
+                    let wall_time = duration.as_nanos().min(i64::MAX as u128) as i64;
+                    decode_received_frame(
+                        raw,
+                        shared.channel,
+                        shared.started_at,
+                        wall_time,
+                        &shared.tx,
+                    )
+                }
+                Err(error) => Err(CandlelightError::Worker(error.to_string())),
+            },
+            Err(error) => {
+                let error = CandlelightError::from(error);
+                if raw.is_empty() {
+                    Err(error)
+                } else {
+                    Err(error.with_raw(raw))
+                }
+            }
+        };
+        let terminal = match &outcome {
+            Ok(_) => false,
+            Err(error) => matches!(
+                error.diagnostic(),
+                CandlelightError::Disconnected
+                    | CandlelightError::BusOff(_)
+                    | CandlelightError::Worker(_)
+            ),
+        };
+        if matches!(
+            enqueue_rx_event(&sender, &shared.overflowed, outcome),
+            RxEnqueue::Closed
+        ) {
+            shared.stopped.store(true, Ordering::Release);
+            break;
+        }
+        if terminal || shared.stopped.load(Ordering::Acquire) {
+            shared.stopped.store(true, Ordering::Release);
+            break;
+        }
+        input.submit(completion.buffer);
+    }
+}
+
 enum Command {
     Start {
         bitrate: u32,
         listen_only: bool,
         session_origin: Instant,
-        reply: mpsc::Sender<Result<(), CandlelightError>>,
+        reply: mpsc::Sender<Result<RxFeed, CandlelightError>>,
     },
     Stop(mpsc::Sender<Result<(), CandlelightError>>),
-    Receive {
-        timeout: Duration,
-        reply: mpsc::Sender<Result<GsUsbFrame, CandlelightError>>,
-    },
     Transmit {
         frame: CanFrame,
         timeout: Duration,
@@ -588,6 +781,7 @@ pub struct CandlelightTransport {
     _channel_lease: CandlelightChannelLease,
     commands: mpsc::Sender<Command>,
     worker: Option<JoinHandle<()>>,
+    rx: Option<RxFeed>,
     communication_sink: Option<crate::communication_trace::CommunicationSink>,
 }
 impl CandlelightTransport {
@@ -642,9 +836,6 @@ impl CandlelightTransport {
                                 Command::Stop(reply) => {
                                     let _ = reply.send(owner.stop());
                                 }
-                                Command::Receive { timeout, reply } => {
-                                    let _ = reply.send(owner.receive(timeout));
-                                }
                                 Command::Transmit {
                                     frame,
                                     timeout,
@@ -671,6 +862,7 @@ impl CandlelightTransport {
                 _channel_lease: channel_lease,
                 commands,
                 worker: Some(worker),
+                rx: None,
                 communication_sink: None,
             }),
             other => {
@@ -694,18 +886,53 @@ impl CandlelightTransport {
         listen_only: bool,
         session_origin: Instant,
     ) -> Result<(), CandlelightError> {
-        self.call(|reply| Command::Start {
-            bitrate,
-            listen_only,
-            session_origin,
-            reply,
-        })
+        self.rx = None;
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(Command::Start {
+                bitrate,
+                listen_only,
+                session_origin,
+                reply,
+            })
+            .map_err(|_| CandlelightError::Disconnected)?;
+        let feed = result.recv().map_err(|_| CandlelightError::Disconnected)??;
+        self.rx = Some(feed);
+        Ok(())
     }
     pub fn stop(&mut self) -> Result<(), CandlelightError> {
+        self.rx = None;
         self.call(Command::Stop)
     }
     pub fn receive(&mut self, timeout: Duration) -> Result<GsUsbFrame, CandlelightError> {
-        self.call(|reply| Command::Receive { timeout, reply })
+        let Some(feed) = self.rx.as_ref() else {
+            return Err(CandlelightError::NotStarted);
+        };
+        match feed.receiver.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(CandlelightError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CandlelightError::Disconnected),
+        }
+    }
+    /// Non-blocking discard of up to 256 queued events before a diagnostic TX.
+    pub fn drain_rx(&mut self) -> usize {
+        let Some(feed) = self.rx.as_ref() else {
+            return 0;
+        };
+        let mut drained = 0;
+        for _ in 0..256 {
+            match feed.receiver.try_recv() {
+                Ok(_) => drained += 1,
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        drained
+    }
+    /// Number of USB RX packets dropped because the bounded reader queue was full.
+    pub fn rx_overflow_count(&self) -> u64 {
+        self.rx
+            .as_ref()
+            .map_or(0, |feed| feed.shared.overflowed.load(Ordering::Relaxed))
     }
     /// USB completion confirms submission; CAN transmission is confirmed only by
     /// a later TX echo from `receive`, carrying this assigned echo ID.
@@ -741,15 +968,13 @@ impl Drop for CandlelightTransport {
 }
 struct UsbOwner {
     interface: Interface,
-    input: Endpoint<Bulk, In>,
     output: Endpoint<Bulk, Out>,
     identity: CandlelightIdentity,
     started: bool,
     needs_reset: bool,
     listen_only: bool,
-    pending_tx: BTreeMap<u32, CanFrame>,
-    next_echo: u32,
-    started_at: Instant,
+    pending_tx: Arc<Mutex<PendingTx>>,
+    reader: Option<ReaderThread>,
 }
 impl UsbOwner {
     fn open(usb: DeviceInfo, interface_number: u8, channel: u8) -> Result<Self, CandlelightError> {
@@ -803,7 +1028,7 @@ impl UsbOwner {
                 "GS_USB firmware packet quirk/protocol extension is unsupported",
             ));
         }
-        let input = interface
+        let _ = interface
             .endpoint::<Bulk, In>(endpoints.input)
             .map_err(usb_error)?;
         let output = interface
@@ -822,15 +1047,13 @@ impl UsbOwner {
         };
         Ok(Self {
             interface,
-            input,
             output,
             identity,
             started: false,
             needs_reset: false,
             listen_only: false,
-            pending_tx: BTreeMap::new(),
-            next_echo: 0,
-            started_at: Instant::now(),
+            pending_tx: Arc::new(Mutex::new(PendingTx::default())),
+            reader: None,
         })
     }
     fn control_out(&self, request: GsUsbRequest, bytes: &[u8]) -> Result<(), CandlelightError> {
@@ -852,7 +1075,7 @@ impl UsbOwner {
         bitrate: u32,
         listen_only: bool,
         session_origin: Instant,
-    ) -> Result<(), CandlelightError> {
+    ) -> Result<RxFeed, CandlelightError> {
         let timing = self.identity.timing.for_bitrate(bitrate)?;
         let mode = mode_bytes(self.identity.timing.features, listen_only)?;
         self.stop()?;
@@ -860,16 +1083,38 @@ impl UsbOwner {
         self.needs_reset = true;
         self.control_out(GsUsbRequest::Mode, &mode)?;
         self.listen_only = listen_only;
+        let input = self
+            .interface
+            .endpoint::<Bulk, In>(self.identity.endpoints.input)
+            .map_err(usb_error)?;
+        let shared = Arc::new(RxShared {
+            channel: self.identity.channel,
+            started_at: session_origin,
+            tx: self.pending_tx.clone(),
+            stopped: AtomicBool::new(false),
+            overflowed: AtomicU64::new(0),
+        });
+        let (sender, receiver) = mpsc::sync_channel(RX_CHANNEL_CAPACITY);
+        let reader = ReaderThread::spawn(shared.clone(), move |shared| {
+            run_usb_rx_reader(input, shared, sender);
+        })?;
+        self.reader = Some(reader);
         self.started = true;
-        self.started_at = session_origin;
-        Ok(())
+        Ok(RxFeed { receiver, shared })
     }
     fn stop(&mut self) -> Result<(), CandlelightError> {
         self.started = false;
-        self.control_out(GsUsbRequest::Mode, &reset_mode_bytes())?;
+        if let Some(mut reader) = self.reader.take() {
+            reader.stop();
+        }
+        let result = self.control_out(GsUsbRequest::Mode, &reset_mode_bytes());
         self.needs_reset = false;
-        self.pending_tx.clear();
-        Ok(())
+        self.pending_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .frames
+            .clear();
+        result
     }
     fn transmit(
         &mut self,
@@ -882,20 +1127,18 @@ impl UsbOwner {
         if self.listen_only {
             return Err(CandlelightError::PassiveTransmit);
         }
-        if self.pending_tx.len() >= 10 {
-            return Err(protocol(
-                "GS_USB TX echo queue is full; receive pending confirmations first",
-            ));
-        }
-        while self.next_echo == RX_ECHO_ID || self.pending_tx.contains_key(&self.next_echo) {
-            self.next_echo = self.next_echo.wrapping_add(1);
-        }
-        let echo_id = self.next_echo;
-        self.next_echo = self.next_echo.wrapping_add(1);
+        let mut pending = self
+            .pending_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let echo_id = pending.allocate().ok_or_else(|| {
+            protocol("GS_USB TX echo queue is full; receive pending confirmations first")
+        })?;
         let bytes = encode_frame(&frame, echo_id, self.identity.channel)?;
         frame.direction = CanDirection::Tx;
         // Keep uncertain submissions until an echo or reset; never automatically retry.
-        self.pending_tx.insert(echo_id, frame);
+        pending.frames.insert(echo_id, frame);
+        drop(pending);
         let completion = self.output.transfer_blocking(bytes.into(), timeout);
         completion.status.map_err(CandlelightError::from)?;
         if completion.actual_len != 20 {
@@ -903,53 +1146,215 @@ impl UsbOwner {
         }
         Ok(echo_id)
     }
-    fn receive(&mut self, timeout: Duration) -> Result<GsUsbFrame, CandlelightError> {
-        if !self.started {
-            return Err(CandlelightError::NotStarted);
-        }
-        let completion = self.input.transfer_blocking(
-            Buffer::new(
-                20usize.div_ceil(self.input.max_packet_size()) * self.input.max_packet_size(),
-            ),
-            timeout,
-        );
-        completion.status.map_err(|error| {
-            let error = CandlelightError::from(error);
-            if completion.actual_len == 0 {
-                error
+}
+
+#[cfg(test)]
+mod rx_reader_tests {
+    use super::{
+        CanDirection, CanFrame, CandlelightError, PendingTx, RX_ECHO_ID, READER_STOP_TIMEOUT,
+        RX_CHANNEL_CAPACITY, ReaderThread, RxEnqueue, RxShared, decode_received_frame,
+        enqueue_rx_event,
+    };
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn rx_packet(channel: u8, id: u32, data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 20];
+        bytes[..4].copy_from_slice(&RX_ECHO_ID.to_le_bytes());
+        bytes[4..8].copy_from_slice(&id.to_le_bytes());
+        bytes[8] = data.len() as u8;
+        bytes[9] = channel;
+        bytes[12..12 + data.len()].copy_from_slice(data);
+        bytes
+    }
+
+    fn echo_packet(channel: u8, echo_id: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 12];
+        bytes[..4].copy_from_slice(&echo_id.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        bytes[8] = 0xFF;
+        bytes[9] = channel;
+        bytes
+    }
+
+    fn shared_session(tx: Arc<Mutex<PendingTx>>) -> Arc<RxShared> {
+        Arc::new(RxShared {
+            channel: 0,
+            started_at: Instant::now(),
+            tx,
+            stopped: AtomicBool::new(false),
+            overflowed: AtomicU64::new(0),
+        })
+    }
+
+    #[test]
+    fn bounded_channel_backpressure_drops_without_blocking_and_counts_overflow() {
+        let shared = shared_session(Arc::new(Mutex::new(PendingTx::default())));
+        let (sender, receiver) = mpsc::sync_channel(2);
+        assert!(RX_CHANNEL_CAPACITY >= 256);
+        for id in 0x100..0x103u32 {
+            let raw = rx_packet(0, id, &[id as u8]);
+            let frame = decode_received_frame(
+                &raw,
+                0,
+                shared.started_at,
+                1,
+                shared.tx.as_ref(),
+            )
+            .unwrap();
+            let outcome = enqueue_rx_event(&sender, &shared.overflowed, Ok(frame));
+            if id < 0x102 {
+                assert!(matches!(outcome, RxEnqueue::Enqueued));
             } else {
-                error.with_raw(&completion.buffer[..completion.actual_len])
+                assert!(matches!(outcome, RxEnqueue::Dropped));
             }
-        })?;
-        let elapsed = self.started_at.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-        let wall_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| CandlelightError::Worker(e.to_string()))?
-            .as_nanos()
-            .min(i64::MAX as u128) as i64;
-        let raw = &completion.buffer[..completion.actual_len];
-        if raw.len() >= 12 && raw[9] != self.identity.channel {
-            return Err(protocol("GS_USB reply belongs to another CAN channel").with_raw(raw));
         }
-        let mut decoded = match decode_frame(raw, elapsed, wall_time) {
-            Err(error @ CandlelightError::BusOff(_)) => {
-                self.started = false;
-                return Err(error);
-            }
-            other => other?,
+        assert_eq!(shared.overflowed.load(Ordering::Relaxed), 1);
+        let first = receiver.recv_timeout(Duration::from_millis(50)).unwrap().unwrap();
+        let second = receiver.recv_timeout(Duration::from_millis(50)).unwrap().unwrap();
+        assert_eq!(first.frame.can_id, 0x100);
+        assert_eq!(second.frame.can_id, 0x101);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn rapid_burst_rx_keeps_order_and_resolves_tx_echo() {
+        let pending = Arc::new(Mutex::new(PendingTx::default()));
+        let shared = shared_session(pending.clone());
+        let original = CanFrame {
+            elapsed_ns: 0,
+            wall_time_unix_ns: 0,
+            can_id: 0x7E0,
+            extended: false,
+            direction: CanDirection::Tx,
+            data: vec![0x02, 0x01, 0x0C],
+            flags: 0,
         };
-        if decoded.echo_id != RX_ECHO_ID {
-            let original = self
-                .pending_tx
-                .remove(&decoded.echo_id)
-                .ok_or_else(|| protocol("Unexpected GS_USB TX echo ID").with_raw(raw))?;
-            // Only echo_id identifies a TX confirmation in GS_USB; Linux does not
-            // require echoed CAN ID or payload. Restore the submitted frame.
-            decoded.frame.can_id = original.can_id;
-            decoded.frame.extended = original.extended;
-            decoded.frame.data = original.data;
+        let echo_id = {
+            let mut tx = pending.lock().unwrap();
+            let echo_id = tx.allocate().unwrap();
+            tx.frames.insert(echo_id, original.clone());
+            echo_id
+        };
+        let (sender, receiver) = mpsc::sync_channel(RX_CHANNEL_CAPACITY);
+        let mut packets = Vec::new();
+        for id in 0x200..0x205u32 {
+            packets.push(rx_packet(0, id, &[id as u8, 0xAA]));
+            if id == 0x202 {
+                packets.push(echo_packet(0, echo_id));
+            }
         }
-        Ok(decoded)
+        for raw in &packets {
+            let frame = decode_received_frame(
+                raw,
+                0,
+                shared.started_at,
+                42,
+                shared.tx.as_ref(),
+            )
+            .unwrap();
+            assert!(matches!(
+                enqueue_rx_event(&sender, &shared.overflowed, Ok(frame)),
+                RxEnqueue::Enqueued
+            ));
+        }
+        let mut received = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            received.push(event.unwrap());
+        }
+        assert_eq!(received.len(), 6);
+        let ids: Vec<_> = received
+            .iter()
+            .filter(|frame| frame.frame.direction == CanDirection::Rx)
+            .map(|frame| frame.frame.can_id)
+            .collect();
+        assert_eq!(ids, [0x200, 0x201, 0x202, 0x203, 0x204]);
+        let echoed = received
+            .iter()
+            .find(|frame| frame.frame.direction == CanDirection::Tx)
+            .unwrap();
+        assert_eq!(echoed.echo_id, echo_id);
+        assert_eq!(echoed.frame.can_id, original.can_id);
+        assert_eq!(echoed.frame.data, original.data);
+        assert!(!echoed.frame.extended);
+        assert!(pending.lock().unwrap().frames.is_empty());
+        assert!(shared.tx.lock().unwrap().frames.is_empty());
+        assert_eq!(shared.overflowed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn rx_reader_stops_within_bound_and_restarts_cleanly() {
+        let spawn = |finished: Arc<AtomicBool>| {
+            let shared = shared_session(Arc::new(Mutex::new(PendingTx::default())));
+            let reader = ReaderThread::spawn(shared.clone(), move |shared| {
+                while !shared.stopped.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                finished.store(true, Ordering::Release);
+            })
+            .unwrap();
+            (reader, shared)
+        };
+        let first_finished = Arc::new(AtomicBool::new(false));
+        let (mut first, first_shared) = spawn(first_finished.clone());
+        let started = Instant::now();
+        first.stop();
+        assert!(started.elapsed() < READER_STOP_TIMEOUT + Duration::from_millis(250));
+        assert!(first_finished.load(Ordering::Acquire));
+        assert!(first_shared.stopped.load(Ordering::Acquire));
+        let started = Instant::now();
+        first.stop();
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        let second_finished = Arc::new(AtomicBool::new(false));
+        let (mut second, second_shared) = spawn(second_finished.clone());
+        assert!(!second_shared.stopped.load(Ordering::Acquire));
+        second.stop();
+        assert!(second_finished.load(Ordering::Acquire));
+        assert!(second_shared.stopped.load(Ordering::Acquire));
+
+        let third_finished = Arc::new(AtomicBool::new(false));
+        let (third, _) = spawn(third_finished.clone());
+        drop(third);
+        assert!(third_finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn receiver_closure_is_reported_without_panicking() {
+        let shared = shared_session(Arc::new(Mutex::new(PendingTx::default())));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        let raw = rx_packet(0, 0x123, &[0x01]);
+        let frame = decode_received_frame(
+            &raw,
+            0,
+            shared.started_at,
+            1,
+            shared.tx.as_ref(),
+        )
+        .unwrap();
+        assert!(matches!(
+            enqueue_rx_event(&sender, &shared.overflowed, Ok(frame)),
+            RxEnqueue::Closed
+        ));
+        let mismatched = decode_received_frame(
+            &raw,
+            1,
+            shared.started_at,
+            1,
+            shared.tx.as_ref(),
+        );
+        assert!(matches!(
+            mismatched.unwrap_err().diagnostic(),
+            CandlelightError::Protocol(_)
+        ));
     }
 }
 

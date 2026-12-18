@@ -1,25 +1,116 @@
-use crate::j2534::{J2534Failure, PassThruApi};
+use crate::j2534::{J2534Failure, PassThruApi, is_standard_obd_flow_control_route};
 use lognook_j2534_protocol::{
-    J2534Identity, MAX_SUBARU_SSM_ADDRESSES, Mode01Payload, Mode09Response,
-    OemCandidateRequestKind, OemCandidateResponse, StandardDtcResponse, StandardDtcService,
-    SubaruSsmReadPayload, WorkerErrorKind, is_supported_mode09_pid,
+    J2534Identity, MAX_MODE01_PIDS_PER_GROUP, MAX_SUBARU_SSM_ADDRESSES, Medg981CanFrame,
+    Medg981Read, Medg981Transport, Mode01BatchGroupResponse, Mode01Payload, Mode09Response,
+    OemCandidateRequestKind, OemCandidateResponse,
+    StandardDtcResponse, StandardDtcService, SubaruSsmReadPayload, WorkerErrorKind,
+    is_supported_mode09_pid,
 };
 use lognook_j2534_protocol::subaru_ssm::{
     build_ecu_init, build_read_addresses, parse_ssm2_frame,
 };
 use std::collections::HashSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+const MAX_CACHED_OEM_FILTERS: usize = 2;
 const SSM2_ADDRESS_BATCH_SIZE: usize = 32;
 const SSM2_READ_TIMEOUT_MS: u32 = 2_500;
+const MEDG_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1_250);
+const MEDG_CAN5_ARM: [u8; 16] = [
+    0x3D, 0x24, 0x00, 0x80, 0xBE, 0x70, 0x00, 0x08, b'C', b'A', b'N', b'5', 0x00, 0x00, 0x02,
+    0x58,
+];
+const MEDG_CAN5_REFRESH: [u8; 12] = [
+    0x3D, 0x24, 0x00, 0x80, 0xBE, 0x74, 0x00, 0x04, 0x00, 0x00, 0x02, 0x58,
+];
+const MEDG_CAN5_STOP: [u8; 16] = [
+    0x3D, 0x24, 0x00, 0x80, 0xBE, 0x70, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];
+
+// Live-verified 15-DID periodic table for MEDG9.8.1 (all addresses <= 0x0080A457,
+// max 7 payload bytes per DID, sent strictly 1 segment per 10-byte 0x2C 02 call).
+const MEDG_PERIODIC_DIDS: &[(u8, &[(u32, u8)])] = &[
+    (
+        0x00,
+        &[
+            (0x0080_383C, 4), // rpm
+            (0x0080_35A8, 1), // gear_pn
+            (0x007F_8B64, 1), // tr_reason
+            (0x007F_8A9B, 1), // cyl_cut
+        ],
+    ),
+    (
+        0x01,
+        &[
+            (0x0080_70A8, 4), // knock_adj
+            (0x007F_96D5, 1), // selectshift
+            (0x007F_98A0, 1), // brake_a
+        ],
+    ),
+    (
+        0x02,
+        &[
+            (0x0080_71E4, 4), // spark_cyl1
+            (0x007F_9DD4, 1), // pad_b
+            (0x007F_9DD5, 1), // pad_a
+        ],
+    ),
+    (0x03, &[(0x0080_272C, 4)]), // lambda_act
+    (0x04, &[(0x0080_2F64, 4)]), // rail_act
+    (0x05, &[(0x0080_40B4, 4)]), // wgdc
+    (0x06, &[(0x0080_1BD4, 4)]), // vct_des
+    (0x07, &[(0x0080_1698, 4)]), // pedal
+    (0x08, &[(0x007F_9440, 4)]), // vss_mph
+    (0x09, &[(0x0080_0A58, 4)]), // ect_f
+    (0x0A, &[(0x0080_2064, 4)]), // act_f (post-IC Manifold ACT)
+    (0x0B, &[(0x0080_41D8, 4)]), // tip_des_inhg
+    (0x0C, &[(0x0080_3000, 4)]), // rail_des
+    (0x0D, &[(0x0080_3704, 4)]), // lambda_wot
+    (0x0E, &[(0x0080_3FE0, 4)]), // tip_act_raw
+];
+
+/// Exact 64-round 24-bit Ford App UDS 0x27 Level A key (0x0043D07C, secret "DEDOI").
+pub(crate) fn app_key_level_a(seed24: u32) -> u32 {
+    let swapped = ((seed24 & 0xFF) << 16) | (seed24 & 0xFF00) | ((seed24 >> 16) & 0xFF);
+    let words = [(0x44_u32 << 24) | swapped, 0x4544_4F49_u32];
+    let mut r8: u32 = 0x00C5_41A9;
+    for word in words {
+        let mut r10 = word;
+        for _ in 0..32 {
+            let b = (r10 ^ r8) & 1;
+            r8 = (b << 23) | (r8 >> 1);
+            let r9 = (r8 >> 23) & 1;
+            if r9 != 0 {
+                for sh in [20, 15, 12, 5, 3] {
+                    r8 ^= 1 << sh;
+                }
+            }
+            r10 >>= 1;
+        }
+    }
+    let out = (((r8 >> 4) & 0xFF) << 16)
+        | (((r8 >> 12) & 0xF) << 12)
+        | (((r8 >> 20) & 0xF) << 8)
+        | ((r8 & 0xF) << 4)
+        | ((r8 >> 16) & 0xF);
+    out & 0x00FF_FFFF
+}
 
 pub(crate) struct J2534Session {
     api: Box<dyn PassThruApi>,
     device: Option<u32>,
     channel: Option<u32>,
+    can_channel: Option<u32>,
     expected_ecu: Option<u16>,
     subaru_ssm: bool,
+    medg_keepalive_at: Option<Instant>,
+    medg_transport: Medg981Transport,
+    medg_can5_armed: bool,
+    medg_periodic_active: bool,
     initialized_ssm_ecus: HashSet<u8>,
+    // LRU order: least recently used OEM route filter first.
+    oem_filters: Vec<(u16, u16, u32)>,
 }
 
 impl J2534Session {
@@ -28,9 +119,15 @@ impl J2534Session {
             api,
             device: None,
             channel: None,
+            can_channel: None,
             expected_ecu: None,
             subaru_ssm: false,
+            medg_keepalive_at: None,
+            medg_transport: Medg981Transport::Polling,
+            medg_can5_armed: false,
+            medg_periodic_active: false,
             initialized_ssm_ecus: HashSet::new(),
+            oem_filters: Vec::new(),
         };
         session.device = Some(session.api.open_device()?);
         Ok(session)
@@ -99,6 +196,296 @@ impl J2534Session {
         self.api.start_subaru_ssm_filter(channel)?;
         self.subaru_ssm = true;
         Ok(identity)
+    }
+
+    pub(crate) fn connect_medg981_with_progress(
+        &mut self,
+        can5: bool,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(J2534Identity, Medg981Transport), J2534Failure> {
+        let identity = self.connect_with_progress(progress)?;
+        let device = self.device.expect("connected MEDG device");
+        let channel = self.channel.expect("connected MEDG channel");
+        // Even a lost session-start reply can leave the ECU in the extended session.
+        self.medg_keepalive_at = Some(Instant::now() + MEDG_KEEPALIVE_INTERVAL);
+        self.medg_transport = Medg981Transport::Polling;
+        self.medg_can5_armed = false;
+        self.medg_periodic_active = false;
+
+        progress("medg_extended_session");
+        self.api.read_medg981(channel, &[0x10, 0x03], 400)?;
+        progress("medg_strategy_verification");
+        let strategy = self
+            .api
+            .read_medg981(channel, &[0x23, 0x14, 0, 1, 0, 0x8b, 14], 500)?;
+        if strategy != b"BA8A-14C204-KE" {
+            return Err(J2534Failure::new(
+                WorkerErrorKind::MalformedResponse,
+                "ECU strategy does not match BA8A-14C204-KE",
+            ));
+        }
+
+        // Open secondary raw CAN 0x6A0..0x6A7 channel (best-effort) for fast streaming.
+        let can_channel = match self.api.connect_can_500k(device) {
+            Ok(can_ch) => match self.api.start_can_6a0_filter(can_ch) {
+                Ok(()) => {
+                    self.can_channel = Some(can_ch);
+                    Some(can_ch)
+                }
+                Err(_) => {
+                    let _ = self.api.disconnect(can_ch);
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+
+        if let Some(can_ch) = can_channel {
+            if can5 && self.try_enable_medg_can5(channel, can_ch, progress) {
+                self.medg_transport = Medg981Transport::Can5;
+                progress("medg_transport_can5");
+                return Ok((identity, self.medg_transport));
+            }
+            if self.try_enable_medg_periodic_2a(channel, can_ch, progress) {
+                self.medg_transport = Medg981Transport::Periodic2a;
+                progress("medg_transport_periodic_2a");
+                return Ok((identity, self.medg_transport));
+            }
+        }
+
+        progress("medg_transport_polling");
+        Ok((identity, self.medg_transport))
+    }
+
+    fn unlock_medg_app_level_a(&mut self, channel: u32) -> bool {
+        let Ok(seed_resp) = self.api.read_medg981(channel, &[0x27, 0x03], 400) else {
+            return false;
+        };
+        if seed_resp.len() < 5 || seed_resp[0] != 0x67 || seed_resp[1] != 0x03 {
+            return false;
+        }
+        let seed = (u32::from(seed_resp[2]) << 16)
+            | (u32::from(seed_resp[3]) << 8)
+            | u32::from(seed_resp[4]);
+        if seed == 0 {
+            return true;
+        }
+        let key = app_key_level_a(seed);
+        let key_req = [
+            0x27,
+            0x04,
+            ((key >> 16) & 0xFF) as u8,
+            ((key >> 8) & 0xFF) as u8,
+            (key & 0xFF) as u8,
+        ];
+        self.api
+            .read_medg981(channel, &key_req, 400)
+            .is_ok_and(|resp| resp.starts_with(&[0x67, 0x04]))
+    }
+
+    fn try_enable_medg_can5(
+        &mut self,
+        channel: u32,
+        can_ch: u32,
+        progress: &mut dyn FnMut(&str),
+    ) -> bool {
+        progress("medg_can5_probe");
+        let Ok(bld1) = self
+            .api
+            .read_medg981(channel, &[0x23, 0x14, 0x00, 0x80, 0xBE, 0x60, 0x10], 400)
+        else {
+            return false;
+        };
+        if bld1.len() < 16 || &bld1[..4] != b"BLD1" {
+            return false;
+        }
+        let flags = u32::from_be_bytes([bld1[4], bld1[5], bld1[6], bld1[7]]);
+        if flags & 0x20 == 0 {
+            return false;
+        }
+        if !self.unlock_medg_app_level_a(channel) {
+            return false;
+        }
+        if self.api.read_medg981(channel, &MEDG_CAN5_ARM, 400).is_err() {
+            return false;
+        }
+        self.medg_can5_armed = true;
+
+        // Verify a complete 0x6A0..=0x6A4 burst sharing one seq byte within 500 ms.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut active_seq: Option<u8> = None;
+        let mut mask: u8 = 0;
+        while Instant::now() < deadline {
+            let Ok(frames) = self.api.read_can_6a0_frames(can_ch, 16, 40) else {
+                break;
+            };
+            for frame in frames {
+                if !(0x6A0..=0x6A4).contains(&frame.arb_id) || frame.data.len() < 8 {
+                    continue;
+                }
+                let seq = frame.data[0];
+                if frame.arb_id == 0x6A0 {
+                    active_seq = Some(seq);
+                    mask = 0x01;
+                } else if active_seq == Some(seq) {
+                    mask |= 1 << (frame.arb_id - 0x6A0);
+                    if mask == 0x1F {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Did not verify a complete burst — disarm immediately.
+        let _ = self.api.read_medg981(channel, &MEDG_CAN5_STOP, 300);
+        self.medg_can5_armed = false;
+        false
+    }
+
+    fn try_enable_medg_periodic_2a(
+        &mut self,
+        channel: u32,
+        can_ch: u32,
+        progress: &mut dyn FnMut(&str),
+    ) -> bool {
+        progress("medg_periodic_2a_setup");
+        let _ = self.api.read_medg981(channel, &[0x2A, 0x04], 250);
+        let _ = self.api.read_medg981(channel, &[0x2C, 0x03], 250);
+
+        let mut unlocked = false;
+        let mut defined_pids = Vec::with_capacity(MEDG_PERIODIC_DIDS.len());
+        for &(pid_lo, segs) in MEDG_PERIODIC_DIDS {
+            let mut seg_idx = 0;
+            let mut pid_ok = true;
+            while seg_idx < segs.len() {
+                let (addr, len) = segs[seg_idx];
+                let addr_be = addr.to_be_bytes();
+                let req = [
+                    0x2C, 0x02, 0xF2, pid_lo, 0x14, addr_be[0], addr_be[1], addr_be[2], addr_be[3],
+                    len,
+                ];
+                match self.api.read_medg981(channel, &req, 400) {
+                    Ok(resp) if resp.first() == Some(&0x6C) => {
+                        seg_idx += 1;
+                    }
+                    Err(error) if !unlocked && error.message.contains("NRC 33") => {
+                        unlocked = true;
+                        if !self.unlock_medg_app_level_a(channel) {
+                            pid_ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        pid_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !pid_ok {
+                break;
+            }
+            defined_pids.push(pid_lo);
+        }
+
+        if defined_pids.contains(&0x00) {
+            let mut start_req = Vec::with_capacity(2 + defined_pids.len());
+            start_req.push(0x2A);
+            start_req.push(0x03);
+            start_req.extend_from_slice(&defined_pids);
+            if self
+                .api
+                .read_medg981(channel, &start_req, 400)
+                .is_ok_and(|resp| resp.first() == Some(&0x6A))
+            {
+                let deadline = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < deadline {
+                    if let Ok(frames) = self.api.read_can_6a0_frames(can_ch, 8, 50)
+                        && frames
+                            .iter()
+                            .any(|frame| frame.arb_id == 0x6A0 || frame.arb_id == 0x6A1)
+                    {
+                        self.medg_periodic_active = true;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        let _ = self.api.read_medg981(channel, &[0x2A, 0x04], 250);
+        let _ = self.api.read_medg981(channel, &[0x2C, 0x03], 250);
+        false
+    }
+
+    fn maintain_medg_keepalive(&mut self) -> Result<(), J2534Failure> {
+        let keepalive_at = self.medg_keepalive_at.ok_or_else(|| {
+            J2534Failure::new(
+                WorkerErrorKind::ChannelFailed,
+                "Connect in MEDG9.8.1 mode before reading",
+            )
+        })?;
+        let channel = self.channel.expect("connected MEDG channel");
+        if Instant::now() >= keepalive_at {
+            self.api
+                .read_medg981(channel, &[0x3e, 0], 120)
+                .map_err(|error| {
+                    J2534Failure::new(
+                        WorkerErrorKind::ChannelFailed,
+                        format!("MEDG9.8.1 session keepalive failed: {error}"),
+                    )
+                })?;
+            if self.medg_can5_armed {
+                self.api
+                    .read_medg981(channel, &MEDG_CAN5_REFRESH, 150)
+                    .map_err(|error| {
+                        J2534Failure::new(
+                            WorkerErrorKind::ChannelFailed,
+                            format!("MEDG9.8.1 CAN5 TTL refresh failed: {error}"),
+                        )
+                    })?;
+            }
+            self.medg_keepalive_at = Some(Instant::now() + MEDG_KEEPALIVE_INTERVAL);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86"))]
+    pub(crate) fn is_medg981(&self) -> bool {
+        self.medg_keepalive_at.is_some()
+    }
+
+    pub(crate) fn drain_medg981(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<(Medg981Transport, Vec<Medg981CanFrame>), J2534Failure> {
+        self.maintain_medg_keepalive()?;
+        if self.medg_transport == Medg981Transport::Polling {
+            return Ok((Medg981Transport::Polling, Vec::new()));
+        }
+        let Some(can_ch) = self.can_channel else {
+            return Ok((Medg981Transport::Polling, Vec::new()));
+        };
+        let frames = self
+            .api
+            .read_can_6a0_frames(can_ch, 32, timeout_ms.clamp(1, 500))?;
+        Ok((self.medg_transport, frames))
+    }
+
+    pub(crate) fn read_medg981(&mut self, item: Medg981Read) -> Result<Vec<u8>, J2534Failure> {
+        self.maintain_medg_keepalive()?;
+        let channel = self.channel.expect("connected MEDG channel");
+        // Service 23 does not echo a RAM address. Different reply lengths distinguish
+        // Knock (4 B) and Ignition (5 B) even if a late response arrives on the next read.
+        let (request, truncate_to_4): (&[u8], bool) = match item {
+            Medg981Read::Map => (&[1, 0x0b], false),
+            Medg981Read::Baro => (&[1, 0x33], false),
+            Medg981Read::Knock => (&[0x23, 0x14, 0, 0x80, 0x70, 0xa8, 4], true),
+            Medg981Read::Ignition => (&[0x23, 0x14, 0, 0x80, 0x71, 0xe4, 5], true),
+        };
+        let mut data = self.api.read_medg981(channel, request, 200)?;
+        if truncate_to_4 {
+            data.truncate(4);
+        }
+        Ok(data)
     }
 
     pub(crate) fn read_subaru_ssm_addresses(
@@ -250,6 +637,56 @@ impl J2534Session {
         self.api.read_mode01(channel, pid, 250, self.expected_ecu)
     }
 
+    pub(crate) fn read_mode01_batch(
+        &mut self,
+        groups: &[Vec<u8>],
+    ) -> Result<Vec<Mode01BatchGroupResponse>, J2534Failure> {
+        let channel = self.channel.ok_or_else(|| {
+            J2534Failure::new(
+                WorkerErrorKind::ChannelFailed,
+                "J2534 channel is not connected",
+            )
+        })?;
+        let mut results = Vec::with_capacity(groups.len());
+        for pids in groups {
+            if pids.is_empty() || pids.len() > MAX_MODE01_PIDS_PER_GROUP {
+                results.push(Mode01BatchGroupResponse::Error {
+                    kind: WorkerErrorKind::MalformedResponse,
+                    message: format!(
+                        "Mode 01 PID group must contain 1-{MAX_MODE01_PIDS_PER_GROUP} PIDs"
+                    ),
+                });
+                continue;
+            }
+            match self
+                .api
+                .read_mode01_group(channel, pids, 250, self.expected_ecu)
+            {
+                Ok(responses) => {
+                    results.push(Mode01BatchGroupResponse::Payloads { responses });
+                }
+                Err(error) => {
+                    let fatal = matches!(
+                        error.kind,
+                        WorkerErrorKind::ProviderOpenFailed
+                            | WorkerErrorKind::UnsupportedApi
+                            | WorkerErrorKind::ChannelFailed
+                            | WorkerErrorKind::PassThruFailed
+                            | WorkerErrorKind::IpcFailure
+                    );
+                    if fatal {
+                        return Err(error);
+                    }
+                    results.push(Mode01BatchGroupResponse::Error {
+                        kind: error.kind,
+                        message: error.message,
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+
     pub(crate) fn read_mode09(&mut self, pid: u8) -> Result<Vec<Mode09Response>, J2534Failure> {
         if !is_supported_mode09_pid(pid) {
             return Err(J2534Failure::new(
@@ -303,12 +740,32 @@ impl J2534Session {
                 "OEM candidate requires distinct exact 11-bit request and response IDs",
             ));
         }
+        lognook_j2534_protocol::validate_oem_candidate_request_kind(&request)
+            .map_err(|message| J2534Failure::new(WorkerErrorKind::MalformedResponse, message))?;
         let channel = self.channel.ok_or_else(|| {
             J2534Failure::new(
                 WorkerErrorKind::ChannelFailed,
                 "J2534 channel is not connected",
             )
         })?;
+        if !is_standard_obd_flow_control_route(request_id, response_id) {
+            let cached = self
+                .oem_filters
+                .iter()
+                .position(|&(req, resp, _)| req == request_id && resp == response_id);
+            if let Some(index) = cached {
+                let entry = self.oem_filters.remove(index);
+                self.oem_filters.push(entry);
+            } else {
+                while self.oem_filters.len() >= MAX_CACHED_OEM_FILTERS {
+                    let oldest_filter = self.oem_filters[0].2;
+                    self.api.stop_oem_filter(channel, oldest_filter)?;
+                    self.oem_filters.remove(0);
+                }
+                let filter_id = self.api.start_oem_filter(channel, request_id, response_id)?;
+                self.oem_filters.push((request_id, response_id, filter_id));
+            }
+        }
         self.api
             .read_oem_candidate(channel, request_id, response_id, request, 2_500)
     }
@@ -317,10 +774,43 @@ impl J2534Session {
         self.expected_ecu = None;
         self.subaru_ssm = false;
         self.initialized_ssm_ecus.clear();
-        if let Some(channel) = self.channel.take()
-            && let Err(error) = self.api.disconnect(channel)
-        {
-            eprintln!("OpenPort channel cleanup failed: {error}");
+        let medg = self.medg_keepalive_at.take().is_some();
+        let can5_armed = std::mem::take(&mut self.medg_can5_armed);
+        let periodic_active = std::mem::take(&mut self.medg_periodic_active);
+        self.medg_transport = Medg981Transport::Polling;
+        if let Some(channel) = self.channel.take() {
+            if can5_armed
+                && let Err(error) = self.api.read_medg981(channel, &MEDG_CAN5_STOP, 150)
+            {
+                eprintln!("MEDG9.8.1 CAN5 stop cleanup failed: {error}");
+            }
+            if periodic_active {
+                let _ = self.api.read_medg981(channel, &[0x2A, 0x04], 150);
+                let _ = self.api.read_medg981(channel, &[0x2C, 0x03], 150);
+            }
+            if medg && let Err(error) = self.api.read_medg981(channel, &[0x10, 1], 120) {
+                eprintln!("MEDG9.8.1 session cleanup failed: {error}");
+            }
+            for (_, _, filter_id) in std::mem::take(&mut self.oem_filters) {
+                if let Err(error) = self.api.stop_oem_filter(channel, filter_id) {
+                    eprintln!("OpenPort OEM route filter cleanup failed: {error}");
+                }
+            }
+            if let Some(can_channel) = self.can_channel.take()
+                && let Err(error) = self.api.disconnect(can_channel)
+            {
+                eprintln!("OpenPort raw CAN channel cleanup failed: {error}");
+            }
+            if let Err(error) = self.api.disconnect(channel) {
+                eprintln!("OpenPort channel cleanup failed: {error}");
+            }
+        } else {
+            self.oem_filters.clear();
+            if let Some(can_channel) = self.can_channel.take()
+                && let Err(error) = self.api.disconnect(can_channel)
+            {
+                eprintln!("OpenPort raw CAN channel cleanup failed: {error}");
+            }
         }
         if let Some(device) = self.device.take()
             && let Err(error) = self.api.close_device(device)
@@ -345,7 +835,7 @@ mod tests {
     use super::{J2534Session, PassThruApi};
     use crate::j2534::{J2534Failure, SubaruSsmExchange};
     use lognook_j2534_protocol::{
-        J2534Identity, Mode01Payload, Mode09Payload, Mode09Response, OemCandidatePayload,
+        J2534Identity, Medg981Read, Mode01Payload, Mode09Payload, Mode09Response, OemCandidatePayload,
         OemCandidateRequestKind, OemCandidateResponse, StandardDtcPayload, StandardDtcResponse,
         StandardDtcService, WorkerErrorKind,
     };
@@ -386,6 +876,18 @@ mod tests {
     }
 
     impl PassThruApi for FakeApi {
+        fn read_medg981(&mut self, _channel: u32, request: &[u8], _timeout_ms: u32) -> Result<Vec<u8>, J2534Failure> {
+            self.record(format!("medg:{}", super::hex_bytes(request)));
+            match request {
+                [0x10, sub] => Ok(vec![0x50, *sub]),
+                [0x23, 0x14, 0, 1, 0, 0x8b, 14] if self.fail_at == Some("wrong_medg_strategy") => Ok(b"BA8A-14C204-XX".to_vec()),
+                [0x23, 0x14, 0, 1, 0, 0x8b, 14] => Ok(b"BA8A-14C204-KE".to_vec()),
+                [0x23, 0x14, 0, 0x80, 0x70, 0xa8, 4] => Err(J2534Failure::new(WorkerErrorKind::Timeout, "knock fixture timeout")),
+                [0x23, 0x14, 0, 0x80, 0x71, 0xe4, 5] => Ok(vec![0x41, 0x60, 0, 0, 0x99]),
+                _ => panic!("unexpected MEDG fixture request {request:?}"),
+            }
+        }
+
         fn open_device(&mut self) -> Result<u32, J2534Failure> {
             self.record("open");
             self.fail("open")?;
@@ -565,6 +1067,25 @@ mod tests {
                 .collect())
         }
 
+        fn start_oem_filter(
+            &mut self,
+            _channel: u32,
+            request_id: u16,
+            response_id: u16,
+        ) -> Result<u32, J2534Failure> {
+            self.record(format!("start_oem_filter:{request_id:03X}->{response_id:03X}"));
+            Ok(((request_id as u32) << 16) | response_id as u32)
+        }
+
+        fn stop_oem_filter(&mut self, _channel: u32, filter_id: u32) -> Result<(), J2534Failure> {
+            self.record(format!(
+                "stop_oem_filter:{:03X}->{:03X}",
+                (filter_id >> 16) & 0x7FF,
+                filter_id & 0x7FF
+            ));
+            Ok(())
+        }
+
         fn read_oem_candidate(
             &mut self,
             _channel: u32,
@@ -577,6 +1098,14 @@ mod tests {
                 OemCandidateRequestKind::Mode21 { identifier } => (0x21, vec![identifier]),
                 OemCandidateRequestKind::Mode22 { did } => {
                     (0x22, vec![(did >> 8) as u8, did as u8])
+                }
+                OemCandidateRequestKind::Mode22Batch { dids } => {
+                    let mut bytes = Vec::with_capacity(dids.len() * 2);
+                    for did in dids {
+                        bytes.push((did >> 8) as u8);
+                        bytes.push(did as u8);
+                    }
+                    (0x22, bytes)
                 }
             };
             self.record(format!(
@@ -620,6 +1149,193 @@ mod tests {
             },
             calls,
         )
+    }
+
+    #[test]
+    fn medg_app_key_level_a_matches_rom_verified_vectors() {
+        for (seed, expected) in [
+            (0x00_0000, 0x84_5C0E),
+            (0x12_3456, 0x43_5873),
+            (0xAB_CDEF, 0xCB_5C59),
+            (0xFF_FFFF, 0xEF_A1D7),
+        ] {
+            assert_eq!(super::app_key_level_a(seed), expected, "seed=0x{seed:06X}");
+        }
+    }
+
+    #[test]
+    fn medg_connection_restores_default_and_recovers_from_transient_timeout() {
+        let (api, calls) = fake_api(None);
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        assert!(session.read_medg981(Medg981Read::Ignition).is_err());
+        let (_id, transport) = session.connect_medg981_with_progress(false, &mut |_| {}).unwrap();
+        assert_eq!(transport, lognook_j2534_protocol::Medg981Transport::Polling);
+        assert_eq!(session.read_medg981(Medg981Read::Knock).unwrap_err().kind, WorkerErrorKind::Timeout);
+        // Transient timeout must not permanently lock out subsequent reads.
+        assert_eq!(session.read_medg981(Medg981Read::Knock).unwrap_err().kind, WorkerErrorKind::Timeout);
+        assert_eq!(session.read_medg981(Medg981Read::Ignition).unwrap(), [0x41, 0x60, 0, 0]);
+        drop(session);
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            &calls[4..],
+            [
+                "medg:1003",
+                "medg:23140001008B0E",
+                "medg:2314008070A804",
+                "medg:2314008070A804",
+                "medg:2314008071E405",
+                "medg:1001",
+                "disconnect",
+                "close"
+            ]
+        );
+    }
+
+    #[test]
+    fn medg_strategy_mismatch_restores_default_on_connect_failure() {
+        let (api, calls) = fake_api(Some("wrong_medg_strategy"));
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        assert!(session.connect_medg981_with_progress(false, &mut |_| {}).unwrap_err().message.contains("strategy"));
+        drop(session);
+        let calls = calls.lock().unwrap();
+        assert_eq!(&calls[4..], ["medg:1003", "medg:23140001008B0E", "medg:1001", "disconnect", "close"]);
+    }
+
+    #[test]
+    fn medg_periodic_2a_and_opt_in_can5_negotiate_stream_and_clean_up() {
+        use lognook_j2534_protocol::{Medg981CanFrame, Medg981Transport};
+        use std::collections::VecDeque;
+
+        struct StreamingMedgApi {
+            calls: Arc<Mutex<Vec<String>>>,
+            require_2c_unlock: bool,
+            unlocked: bool,
+            can_batches: VecDeque<Vec<Medg981CanFrame>>,
+        }
+
+        impl StreamingMedgApi {
+            fn record(&self, call: impl Into<String>) {
+                self.calls.lock().unwrap().push(call.into());
+            }
+        }
+
+        impl PassThruApi for StreamingMedgApi {
+            fn open_device(&mut self) -> Result<u32, J2534Failure> { Ok(1) }
+            fn read_version(&mut self, _: u32) -> Result<J2534Identity, J2534Failure> {
+                Ok(J2534Identity { firmware: "1.17".into(), dll_version: "1.02".into(), api_version: "04.04".into() })
+            }
+            fn connect_iso15765(&mut self, _: u32) -> Result<u32, J2534Failure> { Ok(10) }
+            fn connect_can_500k(&mut self, _: u32) -> Result<u32, J2534Failure> { self.record("connect_can"); Ok(20) }
+            fn start_obd_filter(&mut self, _: u32) -> Result<(), J2534Failure> { Ok(()) }
+            fn start_can_6a0_filter(&mut self, _: u32) -> Result<(), J2534Failure> { self.record("filter_can_6a0"); Ok(()) }
+            fn read_can_6a0_frames(&mut self, _: u32, _: usize, _: u32) -> Result<Vec<Medg981CanFrame>, J2534Failure> {
+                Ok(self.can_batches.pop_front().unwrap_or_default())
+            }
+            fn read_medg981(&mut self, _: u32, req: &[u8], _: u32) -> Result<Vec<u8>, J2534Failure> {
+                self.record(format!("medg:{}", super::hex_bytes(req)));
+                match req {
+                    [0x10, sub] => Ok(vec![0x50, *sub]),
+                    [0x23, 0x14, 0, 1, 0, 0x8B, 14] => Ok(b"BA8A-14C204-KE".to_vec()),
+                    [0x23, 0x14, 0, 0x80, 0xBE, 0x60, 0x10] => {
+                        let mut bld1 = b"BLD1".to_vec();
+                        bld1.extend_from_slice(&0x0000_007F_u32.to_be_bytes());
+                        bld1.extend_from_slice(&[0x37, 0xD6, 0x8C, 0x84, 0x22, 0x38, 0x61, 0x40]);
+                        Ok(bld1)
+                    }
+                    [0x27, 0x03] => Ok(vec![0x67, 0x03, 0x12, 0x34, 0x56]),
+                    [0x27, 0x04, 0x43, 0x58, 0x73] => {
+                        self.unlocked = true;
+                        Ok(vec![0x67, 0x04])
+                    }
+                    [0x2C, 0x03] => Ok(vec![0x6C, 0x03]),
+                    [0x2C, 0x02, ..] => {
+                        assert_eq!(req.len(), 10, "0x2C 02 must be strictly 1 segment = 10 bytes");
+                        let addr = u32::from_be_bytes([req[5], req[6], req[7], req[8]]);
+                        assert!(addr <= 0x0080_A457, "0x2C address must stay <= 0x0080A457");
+                        if self.require_2c_unlock && !self.unlocked {
+                            return Err(J2534Failure::new(
+                                WorkerErrorKind::NoResponse,
+                                "MEDG ECU rejected service 2C with NRC 33",
+                            ));
+                        }
+                        Ok(vec![0x6C, 0x02, req[2], req[3]])
+                    }
+                    [0x2A, ..] => Ok(vec![0x6A]),
+                    [0x3D, ..] => Ok(vec![0x7D]),
+                    [0x3E, 0x00] => Ok(Vec::new()),
+                    _ => panic!("unexpected request: {req:02X?}"),
+                }
+            }
+            fn read_mode01(&mut self, _: u32, _: u8, _: u32, _: Option<u16>) -> Result<Vec<Mode01Payload>, J2534Failure> { unreachable!() }
+            fn read_mode06(&mut self, _: u32, _: u8, _: u32) -> Result<Vec<Mode09Response>, J2534Failure> { unreachable!() }
+            fn read_mode09(&mut self, _: u32, _: u8, _: u32) -> Result<Vec<Mode09Response>, J2534Failure> { unreachable!() }
+            fn read_standard_dtc(&mut self, _: u32, _: StandardDtcService, _: u32) -> Result<Vec<StandardDtcResponse>, J2534Failure> { unreachable!() }
+            fn read_oem_candidate(&mut self, _: u32, _: u16, _: u16, _: OemCandidateRequestKind, _: u32) -> Result<Vec<OemCandidateResponse>, J2534Failure> { unreachable!() }
+            fn disconnect(&mut self, ch: u32) -> Result<(), J2534Failure> { self.record(format!("disconnect:{ch}")); Ok(()) }
+            fn close_device(&mut self, _: u32) -> Result<(), J2534Failure> { self.record("close"); Ok(()) }
+        }
+
+        // 1. Default read-only 0x2C+0x2A with NRC 33 -> 0x27 auto-unlock retry (zero 0x3D writes!)
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = StreamingMedgApi {
+            calls: calls.clone(),
+            require_2c_unlock: true,
+            unlocked: false,
+            can_batches: VecDeque::from([
+                vec![Medg981CanFrame { arb_id: 0x6A0, data: vec![0x00, 0x44, 0x48, 0x00, 0x00, 1, 0, 0] }],
+                vec![Medg981CanFrame { arb_id: 0x6A1, data: vec![0x01, 0xC0, 0x20, 0x00, 0x00, 0, 0] }],
+            ]),
+        };
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        let (_, transport) = session.connect_medg981_with_progress(false, &mut |_| {}).unwrap();
+        assert_eq!(transport, Medg981Transport::Periodic2a);
+        let (drain_transport, frames) = session.drain_medg981(20).unwrap();
+        assert_eq!(drain_transport, Medg981Transport::Periodic2a);
+        assert_eq!(frames.len(), 1);
+        drop(session);
+        let log = calls.lock().unwrap();
+        assert!(log.iter().all(|c| !c.starts_with("medg:3D")), "default mode must never send 0x3D writes");
+        assert!(log.contains(&"medg:2704435873".to_string()));
+        assert!(log.contains(&"medg:2A03000102030405060708090A0B0C0D0E".to_string()));
+        assert!(log.ends_with(&[
+            "medg:2A04".to_string(),
+            "medg:2C03".to_string(),
+            "medg:1001".to_string(),
+            "disconnect:20".to_string(),
+            "disconnect:10".to_string(),
+            "close".to_string(),
+        ]));
+
+        // 2. Opt-in CAN5: BLD1 check, 0x27 unlock, 0x3D arm, 5-frame burst verify, clean zero-clear stop.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let burst = (0..5_u32)
+            .map(|i| Medg981CanFrame {
+                arb_id: 0x6A0 + i,
+                data: vec![0x42, 0, 0, 0, 0, 0, 0, 0],
+            })
+            .collect::<Vec<_>>();
+        let api = StreamingMedgApi {
+            calls: calls.clone(),
+            require_2c_unlock: false,
+            unlocked: false,
+            can_batches: VecDeque::from([burst.clone(), burst]),
+        };
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        let (_, transport) = session.connect_medg981_with_progress(true, &mut |_| {}).unwrap();
+        assert_eq!(transport, Medg981Transport::Can5);
+        let (drain_transport, frames) = session.drain_medg981(20).unwrap();
+        assert_eq!(drain_transport, Medg981Transport::Can5);
+        assert_eq!(frames.len(), 5);
+        drop(session);
+        let log = calls.lock().unwrap();
+        assert!(log.contains(&"medg:3D240080BE70000843414E3500000258".to_string()));
+        assert!(log.ends_with(&[
+            "medg:3D240080BE7000080000000000000000".to_string(),
+            "medg:1001".to_string(),
+            "disconnect:20".to_string(),
+            "disconnect:10".to_string(),
+            "close".to_string(),
+        ]));
     }
 
     #[test]
@@ -946,6 +1662,89 @@ mod tests {
     }
 
     #[test]
+    fn oem_filter_cache_installs_once_evicts_lru_and_stops_on_shutdown() {
+        let (api, calls) = fake_api(None);
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        session.connect().unwrap();
+        calls.lock().unwrap().clear();
+
+        for _ in 0..3 {
+            session
+                .read_oem_candidate(
+                    0x710,
+                    0x718,
+                    OemCandidateRequestKind::Mode22 { did: 0x1234 },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "start_oem_filter:710->718")
+                .count(),
+            1
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| !call.starts_with("stop_oem_filter:"))
+        );
+
+        session
+            .read_oem_candidate(
+                0x720,
+                0x728,
+                OemCandidateRequestKind::Mode22 { did: 0x1234 },
+            )
+            .unwrap();
+        session
+            .read_oem_candidate(
+                0x730,
+                0x738,
+                OemCandidateRequestKind::Mode22 { did: 0x1234 },
+            )
+            .unwrap();
+        let filter_calls: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.starts_with("start_oem_filter:") || call.starts_with("stop_oem_filter:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            filter_calls,
+            [
+                "start_oem_filter:710->718",
+                "start_oem_filter:720->728",
+                "stop_oem_filter:710->718",
+                "start_oem_filter:730->738",
+            ]
+        );
+
+        calls.lock().unwrap().clear();
+        drop(session);
+        let cleanup = calls.lock().unwrap();
+        let stop_720 = cleanup
+            .iter()
+            .position(|call| call == "stop_oem_filter:720->728")
+            .expect("cached 720 filter stopped");
+        let stop_730 = cleanup
+            .iter()
+            .position(|call| call == "stop_oem_filter:730->738")
+            .expect("cached 730 filter stopped");
+        let disconnect = cleanup
+            .iter()
+            .position(|call| call == "disconnect")
+            .expect("channel disconnected");
+        assert!(stop_720 < disconnect && stop_730 < disconnect);
+        assert!(cleanup.iter().all(|call| !call.starts_with("start_oem_filter:")));
+    }
+
+    #[test]
     fn invalid_oem_route_is_rejected_before_the_provider_call() {
         let (api, calls) = fake_api(None);
         let mut session = J2534Session::open(Box::new(api)).unwrap();
@@ -980,6 +1779,34 @@ mod tests {
         session.read_mode01(0x0C).unwrap();
 
         assert_eq!(calls.lock().unwrap().last().unwrap(), "read:0C:ecu=7E8");
+    }
+
+    #[test]
+    fn mode01_batch_reads_groups_and_aborts_early_on_fatal_transport_error() {
+        let (api, _) = fake_api(None);
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        session.connect().unwrap();
+        let results = session.read_mode01_batch(&[vec![0x0C], vec![0x0D]]).unwrap();
+        assert_eq!(results.len(), 2);
+
+        let (api, calls) = fake_api(Some("read"));
+        let mut session = J2534Session::open(Box::new(api)).unwrap();
+        session.connect().unwrap();
+        calls.lock().unwrap().clear();
+        let error = session
+            .read_mode01_batch(&[vec![0x0C], vec![0x0D], vec![0x05]])
+            .unwrap_err();
+        assert_eq!(error.kind, WorkerErrorKind::PassThruFailed);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.starts_with("read:"))
+                .count(),
+            1,
+            "fatal transport failure must abort remaining batch groups immediately"
+        );
     }
     #[test]
     fn connect_progress_tracks_actual_calls_and_stops_at_failure() {

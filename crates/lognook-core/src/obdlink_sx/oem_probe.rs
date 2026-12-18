@@ -1,14 +1,11 @@
 use super::ObdLinkSxAdapter;
 use crate::{
     DeviceDescriptor, HardwareAdapter, LogNookError, OemCandidate, OemCandidateTrySpec,
+    adapter::oem_multi_did_result,
     obdlink_sx_protocol::parse_isotp_messages,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{
-    collections::HashMap,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -64,28 +61,6 @@ pub struct OemCandidateTryResult {
     pub error: Option<String>,
     pub evidence_saved: bool,
     pub evidence_save_error: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Decoder {
-    #[serde(rename = "bix")]
-    bit_offset: Option<u32>,
-    #[serde(rename = "len")]
-    bit_length: Option<u32>,
-    #[serde(rename = "mul", default = "one")]
-    multiplier: f64,
-    #[serde(rename = "div", default = "one")]
-    divisor: f64,
-    #[serde(rename = "add", default)]
-    addend: f64,
-    #[serde(rename = "map")]
-    mapping: Option<HashMap<String, Value>>,
-    #[serde(rename = "unit")]
-    unit: Option<String>,
-}
-
-fn one() -> f64 {
-    1.0
 }
 
 pub fn build_oem_candidate_command(spec: &OemCandidateTrySpec) -> Result<String, LogNookError> {
@@ -412,92 +387,8 @@ fn decode_candidate_value(
     value_format: &str,
     data: &[u8],
 ) -> Result<Option<OemCandidateDecodedValue>, String> {
-    if !matches!(value_format, "uint" | "signed" | "enum") {
-        return Err(format!(
-            "Unsupported candidate value format: {value_format}"
-        ));
-    }
-    let decoder: Decoder = serde_json::from_str(&candidate.decoder_json)
-        .map_err(|error| format!("Candidate decoder JSON is invalid: {error}"))?;
-    let Some(bit_offset) = candidate.bit_offset.or(decoder.bit_offset) else {
-        return Ok(None);
-    };
-    let Some(bit_length) = candidate.bit_length.or(decoder.bit_length) else {
-        return Ok(None);
-    };
-    if (candidate.service != "SSM-KWP"
-        && decoder
-            .bit_offset
-            .is_some_and(|offset| offset != bit_offset))
-        || decoder
-            .bit_length
-            .is_some_and(|length| length != bit_length)
-        || !(1..=40).contains(&bit_length)
-        || bit_offset.saturating_add(bit_length) as usize > data.len().saturating_mul(8)
-        || decoder.divisor == 0.0
-        || !decoder.multiplier.is_finite()
-        || !decoder.divisor.is_finite()
-        || !decoder.addend.is_finite()
-        || decoder
-            .unit
-            .as_ref()
-            .is_some_and(|unit| unit != &candidate.unit)
-    {
-        return Err("Candidate decoder does not match the returned data range".into());
-    }
-    let mut raw = 0_u64;
-    for bit in bit_offset..bit_offset + bit_length {
-        let byte = data[(bit / 8) as usize];
-        let shift = 7 - bit % 8;
-        raw = (raw << 1) | u64::from((byte >> shift) & 1);
-    }
-    let raw_signed = if value_format == "signed" && raw & (1 << (bit_length - 1)) != 0 {
-        raw as i128 - (1_i128 << bit_length)
-    } else {
-        raw as i128
-    };
-    let raw_value = raw_signed.to_string();
-    if value_format == "enum" {
-        let enum_value = decoder
-            .mapping
-            .as_ref()
-            .and_then(|mapping| mapping.get(&raw_value))
-            .and_then(enum_display_value);
-        return Ok(Some(OemCandidateDecodedValue {
-            raw_value,
-            value: None,
-            enum_value,
-            unit: candidate.unit.clone(),
-            formula: candidate.formula.clone(),
-            within_catalog_range: None,
-        }));
-    }
-    let value = raw_signed as f64 * decoder.multiplier / decoder.divisor + decoder.addend;
-    if !value.is_finite() {
-        return Err("Candidate decoder produced a non-finite value".into());
-    }
-    let within_catalog_range = Some(
-        candidate.min_value.is_none_or(|min| value >= min)
-            && candidate.max_value.is_none_or(|max| value <= max),
-    );
-    Ok(Some(OemCandidateDecodedValue {
-        raw_value,
-        value: Some(value),
-        enum_value: None,
-        unit: candidate.unit.clone(),
-        formula: candidate.formula.clone(),
-        within_catalog_range,
-    }))
-}
-
-fn enum_display_value(value: &Value) -> Option<String> {
-    let mapped = value.get("value").or_else(|| value.get("description"))?;
-    Some(
-        mapped
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| mapped.to_string()),
-    )
+    let decoder = crate::oem_catalog::compile_oem_candidate_decoder(candidate, value_format);
+    crate::oem_catalog::decode_compiled_data(&decoder, data)
 }
 
 pub fn try_oem_candidate(
@@ -533,7 +424,7 @@ impl ObdLinkSxAdapter {
         &mut self,
         spec: &OemCandidateTrySpec,
     ) -> Result<OemCandidateTryResult, LogNookError> {
-        let exact_adapter_command = build_oem_candidate_command(spec)?;
+        let base_command = build_oem_candidate_command(spec)?;
         if !self.restore_adapter_settings {
             return Err(LogNookError::new(
                 "OEM read requires OBDLink SX ISO 15765-4 CAN 11/500",
@@ -543,14 +434,34 @@ impl ObdLinkSxAdapter {
             .device
             .clone()
             .ok_or_else(|| LogNookError::new("OBDLink SX identity is unavailable"))?;
+        let route_key = (
+            spec.candidate.request_header.to_ascii_uppercase(),
+            spec.candidate.service.to_ascii_uppercase(),
+            spec.candidate.identifier.to_ascii_uppercase(),
+        );
+        let hinted_command = (self.oem_response_count_hint
+            && !self.oem_no_r_hints.contains(&route_key))
+        .then(|| oem_candidate_command_with_r_hint(spec))
+        .transpose()?
+        .flatten();
+        let mut exact_adapter_command = hinted_command
+            .clone()
+            .unwrap_or_else(|| base_command.clone());
         let started_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let request_started = Instant::now();
-        let raw_response = self.command(&exact_adapter_command)?;
+        let mut request_started = Instant::now();
+        let mut raw_response = self.command(&exact_adapter_command)?;
+        let mut decoded = decode_oem_candidate_response(spec, &raw_response);
+        if hinted_command.is_some() && oem_response_needs_plain_retry(&decoded) {
+            self.oem_no_r_hints.insert(route_key);
+            exact_adapter_command = base_command;
+            request_started = Instant::now();
+            raw_response = self.command(&exact_adapter_command)?;
+            decoded = decode_oem_candidate_response(spec, &raw_response);
+        }
         let latency_ms = request_started.elapsed().as_millis() as u64;
-        let decoded = decode_oem_candidate_response(spec, &raw_response);
         Ok(OemCandidateTryResult {
             candidate_id: spec.candidate.candidate_id.clone(),
             exact_adapter_command,
@@ -570,8 +481,400 @@ impl ObdLinkSxAdapter {
             evidence_save_error: None,
         })
     }
+
+    pub(super) fn read_multi_did_group(
+        &mut self,
+        specs: &[OemCandidateTrySpec],
+    ) -> Result<Vec<OemCandidateTryResult>, LogNookError> {
+        let first = specs
+            .first()
+            .ok_or_else(|| LogNookError::new("Mode 22 multi-DID group is empty"))?;
+        for spec in specs {
+            build_oem_candidate_command(spec)?;
+        }
+        if !self.restore_adapter_settings {
+            return Err(LogNookError::new(
+                "OEM read requires OBDLink SX ISO 15765-4 CAN 11/500",
+            ));
+        }
+        let expected = crate::oem_catalog::mode22_batch_expected(specs).map_err(LogNookError::new)?;
+        let device = self
+            .device
+            .clone()
+            .ok_or_else(|| LogNookError::new("OBDLink SX identity is unavailable"))?;
+        let header = first.candidate.request_header.to_ascii_uppercase();
+        let data = expected
+            .iter()
+            .map(|(did, _)| format!("{did:04X}"))
+            .collect::<String>();
+        let base_command = format!("STPX H:{header}, D:22{data}, T:250");
+        let route_key = (header.clone(), "22".into(), data.clone());
+        let total_response_len = 1 + expected
+            .iter()
+            .map(|(_, data_len)| 2 + data_len)
+            .sum::<usize>();
+        let hinted_command = (self.oem_response_count_hint
+            && !self.oem_no_r_hints.contains(&route_key))
+            .then(|| {
+                format!(
+                    "STPX H:{header}, D:22{data}, R:{}, T:250",
+                    super::isotp_frame_count(total_response_len)
+                )
+            });
+        let mut exact_adapter_command = hinted_command
+            .clone()
+            .unwrap_or_else(|| base_command.clone());
+        let started_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut request_started = Instant::now();
+        let mut raw_response = self.command(&exact_adapter_command)?;
+        let mut parsed = parse_multi_did_payload(&raw_response, first);
+        if hinted_command.is_some() {
+            let retry = match &parsed {
+                Ok(Some((_, payload))) => payload == &[0x7F, 0x22, 0x78],
+                Ok(None) => false,
+                Err(error) => {
+                    error.contains("ended before all declared bytes arrived")
+                        || error.contains("truncated")
+                }
+            };
+            if retry {
+                self.oem_no_r_hints.insert(route_key);
+                exact_adapter_command = base_command;
+                request_started = Instant::now();
+                raw_response = self.command(&exact_adapter_command)?;
+                parsed = parse_multi_did_payload(&raw_response, first);
+            }
+        }
+        let latency_ms = request_started.elapsed().as_millis() as u64;
+        let (responder, payload) = match parsed {
+            Ok(Some((responder, payload))) => (responder, payload),
+            Ok(None) => {
+                return Err(LogNookError::new(
+                    "No ISO-TP response frames were returned for the Mode 22 multi-DID request",
+                ));
+            }
+            Err(error) => {
+                return Err(LogNookError::signal(format!(
+                    "Mode 22 multi-DID unpack failed: {error}"
+                )));
+            }
+        };
+        let template = OemCandidateTryResult {
+            candidate_id: first.candidate.candidate_id.clone(),
+            exact_adapter_command,
+            adapter: device,
+            protocol: "ISO 15765-4 (CAN 11/500)".into(),
+            started_at_unix_ms,
+            latency_ms,
+            outcome: OemCandidateOutcome::NoResponse,
+            raw_response,
+            responder_header: None,
+            response_payload: Vec::new(),
+            negative_response_code: None,
+            decoded_value: None,
+            decode_error: None,
+            error: None,
+            evidence_saved: false,
+            evidence_save_error: None,
+        };
+        if payload.len() == 3 && payload[0] == 0x7F && payload[1] == 0x22 {
+            return Ok(specs
+                .iter()
+                .map(|spec| {
+                    oem_multi_did_result(spec, &template, Some(&responder), &payload)
+                })
+                .collect());
+        }
+        let unpacked = crate::oem_catalog::unpack_mode22_multi_did(&payload, &expected)
+            .map_err(|error| {
+                LogNookError::signal(format!("Mode 22 multi-DID unpack failed: {error}"))
+            })?;
+        let mut canonical_by_did = std::collections::HashMap::new();
+        for (did, canonical) in unpacked {
+            canonical_by_did.insert(did, canonical);
+        }
+        let mut results = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let did = u16::from_str_radix(&spec.candidate.identifier, 16)
+                .map_err(|error| LogNookError::new(error.to_string()))?;
+            let canonical = canonical_by_did.get(&did).ok_or_else(|| {
+                LogNookError::signal(format!(
+                    "Mode 22 multi-DID unpack failed: missing DID {did:04X}"
+                ))
+            })?;
+            results.push(oem_multi_did_result(
+                spec,
+                &template,
+                Some(&responder),
+                canonical,
+            ));
+        }
+        Ok(results)
+    }
+}
+
+fn parse_multi_did_payload(
+    raw: &str,
+    spec: &OemCandidateTrySpec,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    let Some(messages) = parse_isotp_messages(raw)? else {
+        return Ok(None);
+    };
+    let mut matching = messages
+        .into_iter()
+        .filter(|(header, _)| header.eq_ignore_ascii_case(&spec.candidate.response_header));
+    let Some((responder, payload)) = matching.next() else {
+        return Err(format!(
+            "Expected ECU {}, received a response from another header",
+            spec.candidate.response_header
+        ));
+    };
+    if matching.next().is_some() {
+        return Err("Multiple responses arrived from the expected ECU".into());
+    }
+    Ok(Some((responder, payload)))
+}
+
+fn expected_oem_response_payload_len(spec: &OemCandidateTrySpec) -> Option<usize> {
+    let candidate = &spec.candidate;
+    let id_bytes = match candidate.service.as_str() {
+        "21" => 1,
+        "22" => 2,
+        _ => return None,
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&candidate.decoder_json).ok()?;
+    let bit_offset = candidate
+        .bit_offset
+        .or_else(|| parsed.get("bix").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok()))?;
+    let bit_length = candidate
+        .bit_length
+        .or_else(|| parsed.get("len").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok()))?;
+    if bit_length == 0 || bit_length > 40 || bit_offset.saturating_add(bit_length) > 320 {
+        return None;
+    }
+    let data_bytes = ((bit_offset + bit_length) as usize).div_ceil(8);
+    Some(1 + id_bytes + data_bytes)
+}
+
+fn oem_candidate_command_with_r_hint(spec: &OemCandidateTrySpec) -> Result<Option<String>, LogNookError> {
+    let Some(payload_len) = expected_oem_response_payload_len(spec) else {
+        return Ok(None);
+    };
+    let frames = super::isotp_frame_count(payload_len);
+    Ok(Some(format!(
+        "STPX H:{}, D:{}{}, R:{frames}, T:250",
+        spec.candidate.request_header.to_ascii_uppercase(),
+        spec.candidate.service.to_ascii_uppercase(),
+        spec.candidate.identifier.to_ascii_uppercase(),
+    )))
+}
+
+fn oem_response_needs_plain_retry(decoded: &OemCandidateResponse) -> bool {
+    if decoded.negative_response_code == Some(0x78) {
+        return true;
+    }
+    decoded.outcome == OemCandidateOutcome::MalformedResponse
+        && decoded.error.as_deref().is_some_and(|error| {
+            error.contains("ended before all declared bytes arrived") || error.contains("truncated")
+        })
 }
 
 #[cfg(test)]
 #[path = "oem_probe_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_oem_probe_tests {
+    use super::super::ObdLinkSxAdapter;
+    use crate::{
+        DeviceDescriptor, HardwareAdapter, OemCandidate, OemCandidateOutcome,
+        OemCandidateTrySpec,
+    };
+    use std::{
+        io::{Cursor, Read, Write},
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
+
+    struct FixturePort {
+        input: Cursor<Vec<u8>>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for FixturePort {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for FixturePort {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.written.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn spec() -> OemCandidateTrySpec {
+        OemCandidateTrySpec {
+            source_policy: crate::OemCandidateSourcePolicy::IndexedPack,
+            candidate: OemCandidate {
+                candidate_id: "sx-fast-candidate".into(),
+                source_id: "SCION_SOURCE".into(),
+                family: "Toyota".into(),
+                brand: "Scion".into(),
+                model_scope: "xB 2014".into(),
+                service: "21".into(),
+                identifier: "01".into(),
+                request_header: "7E0".into(),
+                response_header: "7E8".into(),
+                frequency_hz: None,
+                module_type: "Engine".into(),
+                category: "Engine".into(),
+                name: "Test signal".into(),
+                signal_source_id: "SCION_SOURCE_01".into(),
+                bit_offset: Some(0),
+                bit_length: Some(8),
+                formula: "(raw*(1)/(1))+(0)".into(),
+                decoder_json: "{\"bix\":0,\"len\":8,\"unit\":\"celsius\"}".into(),
+                unit: "celsius".into(),
+                year_filter_json: "{}".into(),
+                ecu_filter: String::new(),
+                source_blob_sha: "reviewed-sha".into(),
+                research_state: "community_reference".into(),
+                vehicle_validation: "not_tested".into(),
+                auto_request: false,
+                confidence: "research".into(),
+                notes: String::new(),
+                suggested_metric: String::new(),
+                source_scope: "vehicle".into(),
+                applicability_specificity: 60,
+                min_value: None,
+                max_value: None,
+                source_url: Some("https://source.test/vehicle".into()),
+                license: Some("CC BY-SA 4.0".into()),
+                license_url: Some("https://source.test/license".into()),
+            },
+            value_format: "uint".into(),
+        }
+    }
+
+    fn adapter_with_transcript(transcript: String) -> (ObdLinkSxAdapter, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let port = FixturePort {
+            input: Cursor::new(transcript.into_bytes()),
+            written: written.clone(),
+        };
+        let mut adapter = ObdLinkSxAdapter::with_port("COM4", Box::new(port));
+        adapter.oem_response_count_hint = true;
+        (adapter, written)
+    }
+
+    #[test]
+    fn sx_oem_poll_rejects_non_can_protocols_before_starting() {
+        let (adapter, _) = adapter_with_transcript(String::new());
+        let error = adapter.validate_oem_candidate_poll(&spec()).unwrap_err();
+        assert!(error.to_string().contains("ISO 15765-4 CAN 11/500"));
+    }
+
+    #[test]
+    fn sx_oem_uses_r_hint_for_fixed_short_did_and_falls_back_on_pending() {
+        let transcript = format!(
+            "{}STPRS\rISO 15765-4 (CAN 11/500) [AT]\r\r>OK\r\r>OK\r\r>OK\r\r>7E8 03 7F 21 78\r\r>7E8 03 61 01 64\r\r>OK\r\r>OK\r\r>OK\r\r>",
+            include_str!("../../tests/fixtures/obdlink_sx/physical_ford_identity.txt"),
+        );
+        let (mut adapter, written) = adapter_with_transcript(transcript);
+
+        let result = adapter.try_oem_candidate_inner(&spec()).unwrap();
+        adapter.disconnect();
+
+        assert_eq!(result.outcome, OemCandidateOutcome::Positive);
+        assert_eq!(result.exact_adapter_command, "STPX H:7E0, D:2101, T:250");
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(commands.contains("STPX H:7E0, D:2101, R:1, T:250\rSTPX H:7E0, D:2101, T:250\r"));
+    }
+
+    #[test]
+    fn sx_oem_remembers_no_r_hint_for_the_route() {
+        let transcript = format!(
+            "{}4100 00 10 00 00\r>ISO 15765-4 (CAN 11/500)\r>OK\r>OK\r>OK\r>7E8 06 41 00 00 10 00 00\r>7E8 03 7F 21 78\r>7E8 03 61 01 64\r>7E8 03 61 01 64\r>",
+            include_str!("../../tests/fixtures/obdlink_sx/physical_ford_identity.txt"),
+        );
+        let (mut adapter, written) = adapter_with_transcript(transcript);
+        adapter.connect().unwrap();
+        written.lock().unwrap().clear();
+
+        let first = adapter
+            .execute_research_test(crate::ResearchTestRequest::OemCandidate(spec()))
+            .unwrap();
+        let second = adapter
+            .execute_research_test(crate::ResearchTestRequest::OemCandidate(spec()))
+            .unwrap();
+
+        assert!(matches!(
+            first,
+            crate::ResearchTestResult::OemCandidate(result)
+                if result.outcome == OemCandidateOutcome::Positive
+        ));
+        assert!(matches!(
+            second,
+            crate::ResearchTestResult::OemCandidate(result)
+                if result.outcome == OemCandidateOutcome::Positive
+        ));
+        assert_eq!(
+            &*written.lock().unwrap(),
+            b"STPX H:7E0, D:2101, R:1, T:250\rSTPX H:7E0, D:2101, T:250\rSTPX H:7E0, D:2101, T:250\r"
+        );
+    }
+
+    #[test]
+    fn sx_oem_multi_did_unpacks_three_dids_from_one_stpx_command() {
+        let transcript =
+            "7E8 10 0A 62 F4 0C 10 F4 0D\r7E8 21 20 F4 05 30 00 00 00\r\r>"
+                .to_string();
+        let (mut adapter, written) = adapter_with_transcript(transcript);
+        adapter.oem_response_count_hint = false;
+        adapter.started = Some(Instant::now());
+        adapter.device = Some(DeviceDescriptor {
+            stable_id: "sx-test".into(),
+            hardware_family: "OBDLink SX".into(),
+            firmware: None,
+            path: Some("COM4".into()),
+        });
+        adapter.restore_adapter_settings = true;
+        let mut specs = Vec::new();
+        for did in ["F40C", "F40D", "F405"] {
+            let mut candidate = spec();
+            candidate.candidate.candidate_id = format!("sx-multi-{did}");
+            candidate.candidate.service = "22".into();
+            candidate.candidate.identifier = did.into();
+            specs.push(candidate);
+        }
+        let results = adapter.read_multi_did_group(&specs).unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.decoded_value.as_ref().unwrap().value.unwrap())
+                .collect::<Vec<_>>(),
+            [16.0, 32.0, 48.0]
+        );
+        assert!(results
+            .iter()
+            .all(|result| result.outcome == OemCandidateOutcome::Positive));
+        assert_eq!(results[0].response_payload, [0x62, 0xF4, 0x0C, 0x10]);
+        assert_eq!(results[1].response_payload, [0x62, 0xF4, 0x0D, 0x20]);
+        assert_eq!(results[2].response_payload, [0x62, 0xF4, 0x05, 0x30]);
+        assert_eq!(
+            &*written.lock().unwrap(),
+            b"STPX H:7E0, D:22F40CF40DF405, T:250\r"
+        );
+    }
+}
